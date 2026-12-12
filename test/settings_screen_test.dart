@@ -9,6 +9,9 @@ import 'package:private_agent/screens/settings_screen.dart';
 import 'package:private_agent/services/action_handler.dart';
 import 'package:private_agent/services/ai_service.dart';
 import 'package:private_agent/services/custom_skill_service.dart';
+import 'package:private_agent/services/device_tools_service.dart';
+import 'package:private_agent/services/hardware_settings_service.dart';
+import 'package:private_agent/services/hitl_settings_service.dart';
 import 'package:private_agent/services/persona_service.dart';
 import 'package:private_agent/services/telegram_service.dart';
 
@@ -86,6 +89,7 @@ void main() {
   });
 
   tearDown(() {
+    DeviceToolsService().configureForTest(handler: null);
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(accessibilityChannel, null);
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -134,7 +138,10 @@ void main() {
         }
 
         expect(controller.position.pixels, closeTo(maxExtent, 0.5));
-        expect(find.text('Tech Jarves on YouTube').hitTestable(), findsOneWidget);
+        expect(find.text('About, Docs & Credits').hitTestable(), findsOneWidget);
+        expect(find.text('Releases & Updates').hitTestable(), findsOneWidget);
+        expect(find.text('Source Repository').hitTestable(), findsOneWidget);
+        expect(find.textContaining('YouTube'), findsNothing);
 
         // Extra downward drag at the bottom should stay clamped without trapping upward drags.
         await tester.drag(scrollViewFinder, const Offset(0, -300));
@@ -183,6 +190,112 @@ void main() {
         expect(find.text('Screen Control is disabled').hitTestable(), findsOneWidget);
         expect(find.text('Open Accessibility Settings').hitTestable(), findsOneWidget);
         expect(isServiceRunningCalls, 1);
+      },
+    );
+
+    testWidgets(
+      'displays and persists HITL response timeout and screenshot privacy toggle',
+      (WidgetTester tester) async {
+        HitlSettingsService().configureForTest(
+          timeoutMinutes: 10,
+          allowScreenshots: true,
+        );
+
+        await tester.pumpWidget(buildTestSettingsScreen());
+        await tester.pumpAndSettle();
+
+        final scrollViewFinder = find.byType(SingleChildScrollView);
+        final scrollView =
+            tester.widget<SingleChildScrollView>(scrollViewFinder);
+        final controller = scrollView.controller!;
+
+        for (var i = 0;
+            i < 20 &&
+                find.text('Allow HITL Screenshots')
+                    .hitTestable()
+                    .evaluate()
+                    .isEmpty &&
+                controller.position.pixels < controller.position.maxScrollExtent;
+            i++) {
+          await tester.drag(scrollViewFinder, const Offset(0, -350));
+          await tester.pumpAndSettle();
+        }
+
+        expect(
+          find.text('HITL Response Timeout (ask_human)').hitTestable(),
+          findsOneWidget,
+        );
+        final screenshotSwitch = find.text('Allow HITL Screenshots');
+        expect(screenshotSwitch.hitTestable(), findsOneWidget);
+
+        await tester.tap(screenshotSwitch);
+        await tester.pumpAndSettle();
+
+        expect(HitlSettingsService().allowScreenshots, isFalse);
+      },
+    );
+
+    testWidgets(
+      'displays Device Access & Storage (SAF) card and persists background camera toggle without nested ListView',
+      (WidgetTester tester) async {
+        HardwareSettingsService().configureForTest(
+          allowBackgroundCamera: true,
+          allowBackgroundMic: true,
+          allowBackgroundLocation: true,
+          skipDiskIo: true,
+        );
+        DeviceToolsService().configureForTest(
+          handler: (method, args) async {
+            if (method == 'getSafFolders') {
+              return [
+                {
+                  'id': 'tree_notes',
+                  'alias': 'notes',
+                  'name': 'NotesFolder',
+                  'canWrite': true,
+                  'uri': 'content://tree/notes',
+                },
+              ];
+            }
+            if (method == 'isNotificationPolicyAccessGranted') {
+              return true;
+            }
+            return {'success': true};
+          },
+        );
+
+        await tester.pumpWidget(buildTestSettingsScreen());
+        await tester.pumpAndSettle();
+
+        expect(find.byType(ListView), findsNothing);
+        final scrollViewFinder = find.byType(SingleChildScrollView);
+        final scrollView =
+            tester.widget<SingleChildScrollView>(scrollViewFinder);
+        final controller = scrollView.controller!;
+
+        for (var i = 0;
+            i < 25 &&
+                find.text('Allow Camera in Background Tasks')
+                    .hitTestable()
+                    .evaluate()
+                    .isEmpty &&
+                controller.position.pixels < controller.position.maxScrollExtent;
+            i++) {
+          await tester.drag(scrollViewFinder, const Offset(0, -350));
+          await tester.pumpAndSettle();
+        }
+
+        expect(find.text('Device Access & Storage (SAF)'), findsOneWidget);
+        expect(find.text('Approved SAF Folders'), findsOneWidget);
+        expect(find.textContaining('NotesFolder'), findsOneWidget);
+
+        final bgCameraSwitch = find.text('Allow Camera in Background Tasks');
+        expect(bgCameraSwitch.hitTestable(), findsOneWidget);
+
+        await tester.tap(bgCameraSwitch);
+        await tester.pumpAndSettle();
+
+        expect(HardwareSettingsService().allowBackgroundCamera, isFalse);
       },
     );
   });

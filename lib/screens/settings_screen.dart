@@ -15,10 +15,14 @@ import 'skills_personas_screen.dart';
 import 'skill_editor_screen.dart';
 import 'persona_editor_screen.dart';
 import 'transfer_hub_screen.dart';
-import 'package:url_launcher/url_launcher.dart';
+import 'about_screen.dart';
 import 'package:flutter_overlay_window/flutter_overlay_window.dart';
 import '../config/feature_flags.dart';
 import '../config/flavor_config.dart';
+import '../services/hitl_settings_service.dart';
+import '../services/device_tools_service.dart';
+import '../services/hardware_settings_service.dart';
+import '../widgets/compact_hub_ui.dart';
 
 class SettingsScreen extends StatefulWidget {
   final AiService aiService;
@@ -44,16 +48,22 @@ class _SettingsScreenState extends State<SettingsScreen>
   late TextEditingController _baseUrlController;
   late TextEditingController _modelController;
   late TextEditingController _telegramTokenController;
+  late TextEditingController _telegramChatIdController;
   bool _obscureKey = true;
   bool _telegramEnabled = false;
+  bool _telegramChatIdEdited = false;
+  bool _isSendingTelegramTest = false;
   bool _autoProceedOnPersonaTimeout = false;
   bool _attachScreenshotOnTask = false;
+  int _hitlTimeoutMinutes = HitlSettingsService.defaultTimeoutMinutes;
+  bool _hitlAllowScreenshots = HitlSettingsService.defaultAllowScreenshots;
   double _maxSteps = 15;
   bool _disableMaxSteps = false;
   late TextEditingController _maxTokensController;
   double _temperature = 1.0;
   bool _useScreenCompression = true;
   bool _useSystemPrompt = true;
+  bool _enableVerbosePromptTrace = false;
   bool _floatingIconEnabled = false;
   bool _isOverlayPermissionGranted = false;
   bool _backgroundServiceEnabled = true;
@@ -62,9 +72,14 @@ class _SettingsScreenState extends State<SettingsScreen>
   bool _canDrawOverlays = false;
   bool _canUseFullScreenIntent = true;
   bool _isNotificationAccessGranted = false;
+  bool _isNotificationPolicyGranted = false;
   bool _isReceiveSmsGranted = false;
   bool _isCallLogGranted = false;
   bool _isAccessibilityEnabled = false;
+  bool _allowBgCamera = true;
+  bool _allowBgMic = true;
+  bool _allowBgLocation = true;
+  List<Map<String, dynamic>> _safFolders = const [];
   final ScrollController _scrollController = ScrollController();
 
   final PersonaService _personaService = PersonaService();
@@ -72,6 +87,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   List<AgentPersona> _allPersonas = [];
   List<CustomSkill> _allSkills = [];
   AgentPersona? _currentActivePersona;
+  AppVersionInfo _appVersionInfo = AppVersionInfo.fallback();
 
   final Map<String, PermissionStatus> _permissions = {};
 
@@ -85,11 +101,24 @@ class _SettingsScreenState extends State<SettingsScreen>
     _telegramTokenController = TextEditingController(
       text: widget.telegramService.botToken,
     );
+    _telegramChatIdController = TextEditingController(
+      text: widget.telegramService.lastActiveChatId ?? '',
+    );
     _telegramEnabled = widget.telegramService.isEnabled;
     _autoProceedOnPersonaTimeout =
         widget.telegramService.autoProceedOnPersonaTimeout;
     _attachScreenshotOnTask =
         widget.telegramService.attachScreenshotOnTaskComplete;
+    _hitlTimeoutMinutes = HitlSettingsService().timeoutMinutes;
+    _hitlAllowScreenshots = HitlSettingsService().allowScreenshots;
+    HitlSettingsService().init().then((_) {
+      if (mounted) {
+        setState(() {
+          _hitlTimeoutMinutes = HitlSettingsService().timeoutMinutes;
+          _hitlAllowScreenshots = HitlSettingsService().allowScreenshots;
+        });
+      }
+    });
     _maxSteps = widget.aiService.rawMaxSteps.toDouble();
     _disableMaxSteps = widget.aiService.disableMaxSteps;
     _temperature = widget.aiService.temperature;
@@ -98,6 +127,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     );
     _useScreenCompression = widget.aiService.useScreenCompression;
     _useSystemPrompt = widget.aiService.useSystemPrompt;
+    _enableVerbosePromptTrace = widget.aiService.enableVerbosePromptTrace;
 
     // Auto-save listeners
     _apiKeyController.addListener(_autoSave);
@@ -108,11 +138,22 @@ class _SettingsScreenState extends State<SettingsScreen>
 
     _checkPermissions();
     _loadBackgroundSettings();
+    _loadDeviceToolsState();
+    _syncTelegramChatIdFromPrefs();
+    _loadAppVersionInfo();
     if (FeatureFlags.floatingOverlayEnabled) {
       _checkOverlayStatus();
     }
     _initPersonasAndSkills();
     _personaService.activePersonaNotifier.addListener(_onActivePersonaChanged);
+  }
+
+  Future<void> _loadAppVersionInfo() async {
+    final info = await widget.screenAutomationService.getAppVersionInfo();
+    if (!mounted) return;
+    setState(() {
+      _appVersionInfo = info;
+    });
   }
 
   Future<void> _loadBackgroundSettings() async {
@@ -172,6 +213,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     _baseUrlController.dispose();
     _modelController.dispose();
     _telegramTokenController.dispose();
+    _telegramChatIdController.dispose();
     _maxTokensController.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -202,15 +244,58 @@ class _SettingsScreenState extends State<SettingsScreen>
     if (state == AppLifecycleState.resumed) {
       _checkPermissions();
       _checkBatteryOptimizationStatus();
+      _syncTelegramChatIdFromPrefs();
       if (FeatureFlags.floatingOverlayEnabled) {
         _checkOverlayStatus();
       }
     }
   }
 
+  Future<void> _syncTelegramChatIdFromPrefs() async {
+    if (_telegramChatIdEdited || _telegramChatIdController.text.isNotEmpty) {
+      return;
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      try {
+        await prefs.reload();
+      } catch (_) {}
+      final savedChatId =
+          (prefs.getString('telegram_last_chat_id') ?? '').trim();
+      if (!mounted ||
+          _telegramChatIdEdited ||
+          _telegramChatIdController.text.isNotEmpty ||
+          savedChatId.isEmpty) {
+        return;
+      }
+      _telegramChatIdController.text = savedChatId;
+    } catch (_) {}
+  }
+
+  Future<void> _loadDeviceToolsState() async {
+    final hw = HardwareSettingsService();
+    await hw.init();
+    final folders = await DeviceToolsService().getSafFolders();
+    final dndAccess =
+        await DeviceToolsService().isNotificationPolicyAccessGranted();
+    if (!mounted) return;
+    setState(() {
+      _allowBgCamera = hw.allowBackgroundCamera;
+      _allowBgMic = hw.allowBackgroundMic;
+      _allowBgLocation = hw.allowBackgroundLocation;
+      _safFolders = folders;
+      _isNotificationPolicyGranted = dndAccess;
+    });
+  }
+
   Future<void> _checkPermissions() async {
     final perms = {
+      'Camera': Permission.camera,
       'Microphone': Permission.microphone,
+      'Photos & Media': Permission.photos,
+      'Videos': Permission.videos,
+      'Audio Files': Permission.audio,
+      'Location': Permission.location,
       'Contacts': Permission.contacts,
       'Phone': Permission.phone,
       'SMS': Permission.sms,
@@ -236,6 +321,7 @@ class _SettingsScreenState extends State<SettingsScreen>
         await widget.screenAutomationService.checkNativePermissions(const [
       'android.permission.RECEIVE_SMS',
       'android.permission.READ_CALL_LOG',
+      'android.permission.READ_SMS',
     ]);
     if (mounted) {
       setState(() {
@@ -243,9 +329,17 @@ class _SettingsScreenState extends State<SettingsScreen>
         _isNotificationAccessGranted = notifAccess;
         _isAccessibilityEnabled = accessibilityEnabled;
         _isReceiveSmsGranted =
-            nativePerms['android.permission.RECEIVE_SMS'] ?? false;
+            (nativePerms['android.permission.RECEIVE_SMS'] ?? false) ||
+                (nativePerms['android.permission.READ_SMS'] ?? false);
         _isCallLogGranted =
             nativePerms['android.permission.READ_CALL_LOG'] ?? false;
+      });
+    }
+    final dndPolicyAccess =
+        await DeviceToolsService().isNotificationPolicyAccessGranted();
+    if (mounted && dndPolicyAccess != _isNotificationPolicyGranted) {
+      setState(() {
+        _isNotificationPolicyGranted = dndPolicyAccess;
       });
     }
   }
@@ -262,11 +356,16 @@ class _SettingsScreenState extends State<SettingsScreen>
       model: _modelController.text.trim(),
     );
 
+    final chatIdText = _telegramChatIdController.text.trim();
     widget.telegramService.saveSettings(
       botToken: _telegramTokenController.text.trim(),
       isEnabled: _telegramEnabled,
+      chatId: chatIdText.isEmpty ? null : chatIdText,
+      clearChatId: _telegramChatIdEdited && chatIdText.isEmpty,
       autoProceedOnPersonaTimeout: _autoProceedOnPersonaTimeout,
       attachScreenshotOnTaskComplete: _attachScreenshotOnTask,
+      hitlTimeoutMinutes: _hitlTimeoutMinutes,
+      allowHitlScreenshots: _hitlAllowScreenshots,
     );
 
     widget.aiService.saveMaxSteps(_maxSteps.toInt());
@@ -276,6 +375,7 @@ class _SettingsScreenState extends State<SettingsScreen>
       maxTokens: int.tryParse(_maxTokensController.text) ?? 1024,
       useScreenCompression: _useScreenCompression,
       useSystemPrompt: _useSystemPrompt,
+      enableVerbosePromptTrace: _enableVerbosePromptTrace,
     );
 
     SharedPreferences.getInstance().then((prefs) {
@@ -297,16 +397,27 @@ class _SettingsScreenState extends State<SettingsScreen>
     }
 
     // Show loading
-    showDialog(
+    bool isLoadingDialogOpen = true;
+    showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (context) => const Center(child: CircularProgressIndicator()),
-    );
+      builder: (context) => const PopScope(
+        canPop: false,
+        child: Center(child: CircularProgressIndicator()),
+      ),
+    ).whenComplete(() {
+      isLoadingDialogOpen = false;
+    });
 
-    final models = await widget.aiService.fetchAvailableModels(baseUrl, apiKey);
-
-    // Hide loading
-    if (mounted) Navigator.pop(context);
+    final List<String> models;
+    try {
+      models = await widget.aiService.fetchAvailableModels(baseUrl, apiKey);
+    } finally {
+      // Hide loading without ever popping SettingsScreen itself
+      if (isLoadingDialogOpen && mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+      }
+    }
 
     if (models.isEmpty) {
       if (mounted) {
@@ -828,6 +939,20 @@ class _SettingsScreenState extends State<SettingsScreen>
                 },
                 contentPadding: EdgeInsets.zero,
               ),
+              SwitchListTile(
+                title: const Text('Debug Prompt & Skill Trace'),
+                subtitle: const Text(
+                  'Record full prompts, skill directives, screen dumps, and raw AI outputs in Task History',
+                ),
+                value: _enableVerbosePromptTrace,
+                onChanged: (bool value) {
+                  setState(() {
+                    _enableVerbosePromptTrace = value;
+                  });
+                  _autoSave();
+                },
+                contentPadding: EdgeInsets.zero,
+              ),
               if (FeatureFlags.floatingOverlayEnabled)
                 SwitchListTile(
                   title: const Text('Enable Floating Agent Icon'),
@@ -895,6 +1020,57 @@ class _SettingsScreenState extends State<SettingsScreen>
                   prefixIcon: const Icon(Icons.send_rounded, size: 18),
                 ),
               ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _telegramChatIdController,
+                keyboardType: TextInputType.number,
+                onChanged: (_) {
+                  _telegramChatIdEdited = true;
+                  _autoSave();
+                },
+                decoration: _buildInputDecoration(
+                  labelText: 'Telegram Chat ID (Auto-linked or Manual)',
+                  hintText: 'Auto-filled when you message your bot',
+                  prefixIcon: const Icon(Icons.tag_rounded, size: 18),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton.icon(
+                  onPressed: _isSendingTelegramTest
+                      ? null
+                      : () async {
+                          setState(() => _isSendingTelegramTest = true);
+                          final chatIdText =
+                              _telegramChatIdController.text.trim();
+                          final res =
+                              await TelegramService.sendRoutineTestMessage(
+                            botTokenOverride:
+                                _telegramTokenController.text.trim(),
+                            chatIdOverride:
+                                chatIdText.isEmpty ? null : chatIdText,
+                          );
+                          if (!mounted) return;
+                          setState(() => _isSendingTelegramTest = false);
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(res.statusMessage),
+                              backgroundColor:
+                                  res.ok ? Colors.green.shade700 : null,
+                            ),
+                          );
+                        },
+                  icon: _isSendingTelegramTest
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.notifications_active_outlined, size: 16),
+                  label: const Text('Send Test Routine Notification'),
+                ),
+              ),
               SwitchListTile(
                 title: const Text('Enable Telegram Bot'),
                 subtitle: const Text('Allows remote control via Telegram chat'),
@@ -908,11 +1084,38 @@ class _SettingsScreenState extends State<SettingsScreen>
               SwitchListTile(
                 title: const Text('Auto-Proceed After Persona Timeout'),
                 subtitle: const Text(
-                  'If a Telegram persona confirmation times out (2 min), continue with the suggested persona instead of cancelling',
+                  'If initial Telegram persona confirmation times out (2 min), continue with the suggested persona instead of cancelling (separate from ask_human HITL timeout below)',
                 ),
                 value: _autoProceedOnPersonaTimeout,
                 onChanged: (val) {
                   setState(() => _autoProceedOnPersonaTimeout = val);
+                  _autoSave();
+                },
+                contentPadding: EdgeInsets.zero,
+              ),
+              const SizedBox(height: 8),
+              CompactStepperField(
+                label: 'HITL Response Timeout (ask_human)',
+                value: _hitlTimeoutMinutes,
+                min: HitlSettingsService.minTimeoutMinutes,
+                max: HitlSettingsService.maxTimeoutMinutes,
+                step: 5,
+                longStep: 30,
+                suffix: 'm',
+                onChanged: (val) {
+                  setState(() => _hitlTimeoutMinutes = val);
+                  _autoSave();
+                },
+              ),
+              const SizedBox(height: 4),
+              SwitchListTile(
+                title: const Text('Allow HITL Screenshots'),
+                subtitle: const Text(
+                  'Attach a redacted screen capture when ask_human or notify_user runs (disable for text-only privacy)',
+                ),
+                value: _hitlAllowScreenshots,
+                onChanged: (val) {
+                  setState(() => _hitlAllowScreenshots = val);
                   _autoSave();
                 },
                 contentPadding: EdgeInsets.zero,
@@ -1161,9 +1364,20 @@ class _SettingsScreenState extends State<SettingsScreen>
           _buildSettingsCard(
             icon: Icons.security_outlined,
             title: 'App Permissions',
-            subtitle: 'Required for automation, microphone, and contacts',
+            subtitle:
+                'Camera, storage media, location, microphone, contacts & triggers',
             isDark: isDark,
             children: _buildPermissionTiles(),
+          ),
+
+          // Device Access & SAF Folders Card
+          _buildSettingsCard(
+            icon: Icons.folder_shared_outlined,
+            title: 'Device Access & Storage (SAF)',
+            subtitle:
+                'Scoped Storage approved folders and background hardware access',
+            isDark: isDark,
+            children: _buildDeviceAccessAndSafTiles(),
           ),
 
           // Personas & Custom Skills Card
@@ -1195,59 +1409,8 @@ class _SettingsScreenState extends State<SettingsScreen>
             ],
           ),
 
-          // 9. About / Links Card
-          _buildSettingsCard(
-            icon: Icons.info_outline_rounded,
-            title: 'About ${FlavorConfig.appName}',
-            subtitle: FlavorConfig.isBeta
-                ? 'Beta Channel • Pre-release testing build'
-                : 'Resources and repository access',
-            isDark: isDark,
-            children: [
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Project Repository'),
-                subtitle: const Text('View source code on GitHub'),
-                leading: const Icon(Icons.code_rounded),
-                onTap: () {
-                  launchUrl(
-                    Uri.parse('https://github.com/nozelrosario/private-ai-agent'),
-                    mode: LaunchMode.externalApplication,
-                  );
-                },
-              ),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Orailnoor on YouTube'),
-                subtitle: const Text('Subscribe for tutorials and updates'),
-                leading: const Icon(
-                  Icons.play_circle_fill_rounded,
-                  color: Colors.red,
-                ),
-                onTap: () {
-                  launchUrl(
-                    Uri.parse('https://www.youtube.com/orailnoor'),
-                    mode: LaunchMode.externalApplication,
-                  );
-                },
-              ),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Tech Jarves on YouTube'),
-                subtitle: const Text('Subscribe for tutorials and updates'),
-                leading: const Icon(
-                  Icons.play_circle_fill_rounded,
-                  color: Colors.red,
-                ),
-                onTap: () {
-                  launchUrl(
-                    Uri.parse('https://www.youtube.com/techjarves'),
-                    mode: LaunchMode.externalApplication,
-                  );
-                },
-              ),
-            ],
-          ),
+          // 9. About & Updates Card
+          _buildAboutSummaryCard(isDark),
             ],
           ),
         ),
@@ -1255,9 +1418,120 @@ class _SettingsScreenState extends State<SettingsScreen>
     );
   }
 
+  List<Widget> _buildDeviceAccessAndSafTiles() {
+    final hw = HardwareSettingsService();
+    return [
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('Allow Camera in Background Tasks'),
+        subtitle: const Text(
+          'Lets autonomous routines invoke take_photo (brief foreground wake fallback on Android 14+)',
+          style: TextStyle(fontSize: 12),
+        ),
+        value: _allowBgCamera,
+        onChanged: (val) async {
+          setState(() => _allowBgCamera = val);
+          await hw.setAllowBackgroundCamera(val);
+        },
+      ),
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('Allow Microphone in Background Tasks'),
+        subtitle: const Text(
+          'Lets autonomous routines record audio clips via record_audio',
+          style: TextStyle(fontSize: 12),
+        ),
+        value: _allowBgMic,
+        onChanged: (val) async {
+          setState(() => _allowBgMic = val);
+          await hw.setAllowBackgroundMic(val);
+        },
+      ),
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('Allow Location in Background Tasks'),
+        subtitle: const Text(
+          'Lets autonomous routines read GPS coordinates via get_location',
+          style: TextStyle(fontSize: 12),
+        ),
+        value: _allowBgLocation,
+        onChanged: (val) async {
+          setState(() => _allowBgLocation = val);
+          await hw.setAllowBackgroundLocation(val);
+        },
+      ),
+      const Divider(height: 20),
+      Row(
+        children: [
+          const Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Approved SAF Folders',
+                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+                ),
+                SizedBox(height: 2),
+                Text(
+                  'Grant persistent read/write access to specific folders (e.g. Documents) without All-Files access.',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          FilledButton.tonalIcon(
+            onPressed: () async {
+              final added = await DeviceToolsService().addSafFolder();
+              if (added != null) {
+                await _loadDeviceToolsState();
+              }
+            },
+            icon: const Icon(Icons.create_new_folder_outlined, size: 18),
+            label: const Text('Add Folder'),
+          ),
+        ],
+      ),
+      const SizedBox(height: 8),
+      if (_safFolders.isEmpty)
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 6),
+          child: Text(
+            'No SAF folders approved yet. App Workspace and MediaStore collections remain available.',
+            style: TextStyle(fontSize: 12, color: Colors.grey),
+          ),
+        )
+      else
+        for (final folder in _safFolders)
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.folder_outlined),
+            title: Text(folder['name']?.toString() ?? 'Folder'),
+            subtitle: Text(
+              'saf://${folder['alias']} (${folder['canWrite'] == true ? 'Read/Write' : 'Read-only'})',
+              style: const TextStyle(fontSize: 11.5),
+            ),
+            trailing: IconButton(
+              icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
+              tooltip: 'Revoke folder access',
+              onPressed: () async {
+                final id = folder['id']?.toString() ?? '';
+                await DeviceToolsService().removeSafFolder(id);
+                await _loadDeviceToolsState();
+              },
+            ),
+          ),
+    ];
+  }
+
   List<Widget> _buildPermissionTiles() {
     final permissionMap = {
+      'Camera': Permission.camera,
       'Microphone': Permission.microphone,
+      'Photos & Media': Permission.photos,
+      'Videos': Permission.videos,
+      'Audio Files': Permission.audio,
+      'Location': Permission.location,
       'Contacts': Permission.contacts,
       'Phone': Permission.phone,
       'SMS': Permission.sms,
@@ -1265,7 +1539,12 @@ class _SettingsScreenState extends State<SettingsScreen>
     };
 
     final icons = {
+      'Camera': Icons.camera_alt_outlined,
       'Microphone': Icons.mic,
+      'Photos & Media': Icons.photo_library_outlined,
+      'Videos': Icons.video_library_outlined,
+      'Audio Files': Icons.library_music_outlined,
+      'Location': Icons.location_on_outlined,
       'Contacts': Icons.contacts,
       'Phone': Icons.phone,
       'SMS': Icons.sms,
@@ -1425,6 +1704,32 @@ class _SettingsScreenState extends State<SettingsScreen>
                 child: const Text('Grant'),
               ),
       ),
+      ListTile(
+        leading: const Icon(Icons.do_not_disturb_on_outlined),
+        title: const Text('Do Not Disturb Policy Access (Optional)'),
+        subtitle: Text(
+          _isNotificationPolicyGranted
+              ? 'Granted: set_dnd & Silent ringer controls active'
+              : 'Optional: required to toggle Do Not Disturb or Silent mode',
+          style: TextStyle(
+            color: _isNotificationPolicyGranted
+                ? Theme.of(context).colorScheme.primary
+                : Colors.orange,
+            fontSize: 12,
+          ),
+        ),
+        trailing: _isNotificationPolicyGranted
+            ? Icon(
+                Icons.check_circle,
+                color: Theme.of(context).colorScheme.primary,
+              )
+            : TextButton(
+                onPressed: () async {
+                  await DeviceToolsService().openNotificationPolicySettings();
+                },
+                child: const Text('Grant'),
+              ),
+      ),
     ]);
 
     return list;
@@ -1519,13 +1824,15 @@ class _SettingsScreenState extends State<SettingsScreen>
                   color: isRunning ? Colors.green : Colors.grey,
                 ),
                 const SizedBox(width: 8),
-                Text(
-                  isRunning
-                      ? 'Screen Control is active'
-                      : 'Screen Control is disabled',
-                  style: TextStyle(
-                    fontWeight: FontWeight.w600,
-                    color: isRunning ? Colors.green : Colors.grey,
+                Expanded(
+                  child: Text(
+                    isRunning
+                        ? 'Screen Control is active'
+                        : 'Screen Control is disabled',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      color: isRunning ? Colors.green : Colors.grey,
+                    ),
                   ),
                 ),
               ],
@@ -2051,5 +2358,135 @@ class _SettingsScreenState extends State<SettingsScreen>
         );
       }
     }
+  }
+
+  Widget _buildAboutSummaryCard(bool isDark) {
+    final palette = HubPalette.of(context);
+    final isBeta = FlavorConfig.isBeta;
+
+    return _buildSettingsCard(
+      icon: Icons.info_outline_rounded,
+      title: 'About ${FlavorConfig.appName}',
+      subtitle: isBeta
+          ? 'Beta Channel • ${_appVersionInfo.formattedVersion}'
+          : 'Version ${_appVersionInfo.formattedVersion} • Docs, releases & credits',
+      isDark: isDark,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: palette.surfaceInset,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: palette.borderSubtle),
+          ),
+          child: Row(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: Image.asset(
+                  'assets/app-logo.png',
+                  width: 44,
+                  height: 44,
+                  fit: BoxFit.cover,
+                  errorBuilder: (context, error, stackTrace) => Container(
+                    width: 44,
+                    height: 44,
+                    color: palette.accentBg,
+                    child: Icon(
+                      Icons.smart_toy_rounded,
+                      color: palette.accentFg,
+                      size: 24,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          FlavorConfig.appName,
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                            color: palette.textPrimary,
+                          ),
+                        ),
+                        MicroMetaPill(
+                          label: isBeta ? 'BETA' : 'STABLE',
+                          fg: isBeta ? palette.warningFg : palette.successFg,
+                          bg: isBeta ? palette.warningBg : palette.successBg,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      '${_appVersionInfo.formattedVersion} • Maintained by @nozelrosario',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.auto_stories_outlined),
+          title: const Text('About, Docs & Credits'),
+          subtitle: const Text(
+            'Documentation guides, release channels & contributor credits',
+          ),
+          trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 16),
+          onTap: () {
+            Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => AboutScreen(
+                  screenAutomationService: widget.screenAutomationService,
+                  initialVersionInfo: _appVersionInfo,
+                ),
+              ),
+            );
+          },
+        ),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.system_update_rounded),
+          title: const Text('Releases & Updates'),
+          subtitle: const Text('Download latest Stable & Beta APKs on GitHub'),
+          trailing: const Icon(Icons.open_in_new_rounded, size: 16),
+          onTap: () {
+            AboutProjectLinks.launchExternal(
+              context,
+              AboutProjectLinks.releasesUrl,
+            );
+          },
+        ),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.code_rounded),
+          title: const Text('Source Repository'),
+          subtitle: const Text('nozelrosario/private-ai-agent on GitHub'),
+          trailing: const Icon(Icons.open_in_new_rounded, size: 16),
+          onTap: () {
+            AboutProjectLinks.launchExternal(
+              context,
+              AboutProjectLinks.repositoryUrl,
+            );
+          },
+        ),
+      ],
+    );
   }
 }

@@ -24,7 +24,10 @@ class _OnboardingScreenState extends State<OnboardingScreen>
 
   int _currentStep = 0;
   bool _isAccessibilityGranted = false;
+  bool _isCameraGranted = false;
   bool _isMicrophoneGranted = false;
+  bool _isPhotosGranted = false;
+  bool _isLocationGranted = false;
   bool _isNotificationsGranted = false;
   bool _isContactsGranted = false;
   bool _isPhoneGranted = false;
@@ -85,7 +88,10 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   Future<void> _checkPermissions() async {
     final accessibilityRunning = await _screenAutomationService
         .isServiceRunning();
+    final cameraStatus = await Permission.camera.status;
     final microphoneStatus = await Permission.microphone.status;
+    final photosStatus = await Permission.photos.status;
+    final locationStatus = await Permission.location.status;
     final notificationsStatus = await Permission.notification.status;
     final contactsStatus = await Permission.contacts.status;
     final phoneStatus = await Permission.phone.status;
@@ -104,7 +110,10 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     if (mounted) {
       setState(() {
         _isAccessibilityGranted = accessibilityRunning;
+        _isCameraGranted = cameraStatus.isGranted;
         _isMicrophoneGranted = microphoneStatus.isGranted;
+        _isPhotosGranted = photosStatus.isGranted;
+        _isLocationGranted = locationStatus.isGranted;
         _isNotificationsGranted = notificationsStatus.isGranted;
         _isContactsGranted = contactsStatus.isGranted;
         _isPhoneGranted = phoneStatus.isGranted;
@@ -416,7 +425,20 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    return Scaffold(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop || _isValidating) return;
+        if (_currentStep > 0) {
+          _pageController.previousPage(
+            duration: const Duration(milliseconds: 400),
+            curve: Curves.easeOutCubic,
+          );
+        } else {
+          _screenAutomationService.moveTaskToBack();
+        }
+      },
+      child: Scaffold(
       backgroundColor: isDark
           ? const Color(0xFF0B0F19)
           : const Color(0xFFF8FAFC),
@@ -467,6 +489,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
             ),
           ),
         ],
+      ),
       ),
     );
   }
@@ -893,6 +916,33 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                   Icons.notifications_active_outlined,
                   _isNotificationAccessGranted,
                   () => _screenAutomationService.openNotificationAccessSettings(),
+                  isDark,
+                ),
+                const SizedBox(height: 12),
+                _buildPermissionCard(
+                  'Camera (Optional)',
+                  'Allows taking photos directly with Camera2 and controlling the flashlight.',
+                  Icons.camera_alt_outlined,
+                  _isCameraGranted,
+                  () => _requestPermission(Permission.camera),
+                  isDark,
+                ),
+                const SizedBox(height: 12),
+                _buildPermissionCard(
+                  'Photos & Media (Optional)',
+                  'Allows finding and sharing saved photos, videos, and downloads.',
+                  Icons.photo_library_outlined,
+                  _isPhotosGranted,
+                  () => _requestPermission(Permission.photos),
+                  isDark,
+                ),
+                const SizedBox(height: 12),
+                _buildPermissionCard(
+                  'Location (Optional)',
+                  'Allows checking or sharing your current GPS location and address when asked.',
+                  Icons.location_on_outlined,
+                  _isLocationGranted,
+                  () => _requestPermission(Permission.location),
                   isDark,
                 ),
                 const SizedBox(height: 12),

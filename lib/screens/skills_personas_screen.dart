@@ -5,10 +5,12 @@ import '../models/custom_skill.dart';
 import '../models/persona_memory.dart';
 import '../services/ai_service.dart';
 import '../services/custom_skill_service.dart';
+import '../services/in_app_hitl_service.dart';
 import '../services/persona_memory_service.dart';
 import '../services/persona_service.dart';
 import '../services/routine_scheduler_service.dart';
 import '../services/routine_service.dart';
+import '../services/task_queue_service.dart';
 import '../services/trigger_registry.dart';
 import '../widgets/ai_composer_sheet.dart';
 import '../widgets/compact_hub_ui.dart';
@@ -72,6 +74,7 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
     _tabController.addListener(_handleTabChange);
     _memoryService.memoryChangedNotifier.addListener(_handleMemoryChanged);
     _personaService.autoPersonaModeNotifier.addListener(_handleAutoModeChanged);
+    _routineService.routinesChangedNotifier.addListener(_handleRoutinesChanged);
     _loadData();
   }
 
@@ -81,6 +84,14 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
 
   void _handleMemoryChanged() {
     if (mounted) _loadData();
+  }
+
+  void _handleRoutinesChanged() {
+    if (mounted) {
+      setState(() {
+        _routines = _routineService.getAllRoutines();
+      });
+    }
   }
 
   void _handleAutoModeChanged() {
@@ -124,6 +135,8 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
     _memoryService.memoryChangedNotifier.removeListener(_handleMemoryChanged);
     _personaService.autoPersonaModeNotifier
         .removeListener(_handleAutoModeChanged);
+    _routineService.routinesChangedNotifier
+        .removeListener(_handleRoutinesChanged);
     _personaSearchCtrl.dispose();
     _skillSearchCtrl.dispose();
     _routineSearchCtrl.dispose();
@@ -156,6 +169,20 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
         return Icons.account_balance_rounded;
       case 'work':
         return Icons.work_rounded;
+      case 'folder':
+        return Icons.folder_rounded;
+      case 'mic':
+        return Icons.mic_rounded;
+      case 'flashlight_on':
+        return Icons.flashlight_on_rounded;
+      case 'location_on':
+        return Icons.location_on_rounded;
+      case 'notifications':
+        return Icons.notifications_rounded;
+      case 'memory':
+        return Icons.memory_rounded;
+      case 'content_paste':
+        return Icons.content_paste_rounded;
       default:
         return Icons.star_rounded;
     }
@@ -1952,6 +1979,9 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
       );
     }
 
+    final rankById = <String, int>{
+      for (int i = 0; i < _routines.length; i++) _routines[i].id: i + 1,
+    };
     final personaNames = {for (final p in _personas) p.id: p.name};
     final query = _routineSearchCtrl.text.trim().toLowerCase();
     final filteredRoutines = _routines.where((r) {
@@ -1981,6 +2011,31 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
           selected: _routineFilter,
           onSelected: (f) => setState(() => _routineFilter = f),
         );
+        final Widget? reorderButton = _routines.length < 2
+            ? null
+            : OutlinedButton.icon(
+                key: const Key('reorder_routines_button'),
+                onPressed: _openReorderRoutinesSheet,
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  minimumSize: const Size(0, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  side: BorderSide(color: palette.accentFg.withValues(alpha: 0.35)),
+                  foregroundColor: palette.accentFg,
+                  backgroundColor: palette.accentBg,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                ),
+                icon: const Icon(Icons.swap_vert_rounded, size: 15),
+                label: const Text(
+                  'Reorder',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                ),
+              );
 
         final controlsSliver = SliverToBoxAdapter(
           child: Padding(
@@ -1991,6 +2046,10 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
                       Expanded(child: searchField),
                       const SizedBox(width: 10),
                       filterBar,
+                      if (reorderButton != null) ...[
+                        const SizedBox(width: 8),
+                        reorderButton,
+                      ],
                     ],
                   )
                 : Column(
@@ -1998,7 +2057,15 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
                     children: [
                       searchField,
                       const SizedBox(height: 8),
-                      filterBar,
+                      Row(
+                        children: [
+                          Expanded(child: filterBar),
+                          if (reorderButton != null) ...[
+                            const SizedBox(width: 8),
+                            reorderButton,
+                          ],
+                        ],
+                      ),
                     ],
                   ),
           ),
@@ -2028,7 +2095,7 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
         }
 
         final cards = filteredRoutines
-            .map((r) => _buildRoutineCard(r, personaNames))
+            .map((r) => _buildRoutineCard(r, personaNames, rankById[r.id] ?? 1))
             .toList();
 
         return CustomScrollView(
@@ -2049,6 +2116,7 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
   Widget _buildRoutineCard(
     AutonomousRoutine routine,
     Map<String, String> personaNames,
+    int rankNumber,
   ) {
     final palette = HubPalette.of(context);
     final isTriggering = _triggeringRoutineId == routine.id;
@@ -2127,6 +2195,35 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
                       ),
                     ),
                     const SizedBox(width: 6),
+                    Container(
+                      key: Key('routine_rank_badge_${routine.id}'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: routine.isEnabled
+                            ? palette.accentBg
+                            : palette.neutralChipBg,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: routine.isEnabled
+                              ? palette.accentFg.withValues(alpha: 0.35)
+                              : palette.borderSubtle,
+                        ),
+                      ),
+                      child: Text(
+                        '#$rankNumber',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w800,
+                          color: routine.isEnabled
+                              ? palette.accentFg
+                              : palette.textSecondary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
                     SizedBox(
                       height: 30,
                       child: Switch(
@@ -2135,9 +2232,14 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
                         onChanged: (val) async {
                           await _routineService.toggleRoutine(routine.id, val);
                           if (val) {
-                            await _schedulerService.scheduleRoutine(
-                              routine.copyWith(isEnabled: true),
-                            );
+                            final refreshed =
+                                _routineService.getRoutineById(routine.id) ??
+                                    routine.copyWith(
+                                      isEnabled: true,
+                                      consecutiveFailures: 0,
+                                      clearLastFailureReason: true,
+                                    );
+                            await _schedulerService.scheduleRoutine(refreshed);
                           } else {
                             await _schedulerService.cancelRoutine(routine.id);
                           }
@@ -2175,61 +2277,104 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
                       fg: palette.accentFg,
                       bg: palette.accentBg,
                     ),
+                    MicroMetaPill(
+                      icon: routine.telegramNotifyLevel ==
+                              RoutineTelegramNotifyLevel.off
+                          ? Icons.notifications_off_outlined
+                          : Icons.send_outlined,
+                      label: 'TG: ${routine.telegramNotifyLevel.shortLabel}',
+                      fg: routine.telegramNotifyLevel ==
+                              RoutineTelegramNotifyLevel.off
+                          ? palette.textSecondary
+                          : palette.infoFg,
+                      bg: routine.telegramNotifyLevel ==
+                              RoutineTelegramNotifyLevel.off
+                          ? palette.neutralChipBg
+                          : palette.infoBg,
+                      borderColor: routine.telegramNotifyLevel ==
+                              RoutineTelegramNotifyLevel.off
+                          ? palette.borderSubtle
+                          : null,
+                    ),
                     if (routine.lastRunStatus != null)
+                      _buildLastRunStatusPill(routine, palette),
+                    if (!routine.isEnabled && routine.consecutiveFailures > 0)
                       MicroMetaPill(
-                        icon: routine.lastRunStatus == 'success'
-                            ? Icons.check_circle_outline_rounded
-                            : Icons.error_outline_rounded,
-                        label: 'Last: ${routine.lastRunStatus}',
-                        fg: routine.lastRunStatus == 'success'
-                            ? palette.successFg
-                            : palette.dangerFg,
-                        bg: routine.lastRunStatus == 'success'
-                            ? palette.successBg
-                            : palette.dangerBg,
+                        icon: Icons.pause_circle_outline_rounded,
+                        label:
+                            'Auto-paused (${routine.consecutiveFailures} failures)',
+                        fg: palette.warningFg,
+                        bg: palette.warningBg,
                       ),
                   ],
                 ),
               ],
             ),
           ),
-          CompactActionFooter(
-            actions: [
-              HubRowAction(
-                icon: Icons.play_arrow_rounded,
-                label: isTriggering ? 'Running...' : 'Run Now',
-                isHighlighted: true,
-                isLoading: isTriggering,
-                onPressed: isTriggering
-                    ? null
-                    : () async {
-                        setState(() => _triggeringRoutineId = routine.id);
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                                'Triggering routine: "${routine.name}"...'),
-                          ),
-                        );
-                        final res = await _schedulerService.triggerRoutine(
-                          routine.id,
-                          isManual: true,
-                        );
-                        if (mounted) {
-                          setState(() => _triggeringRoutineId = null);
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('Routine completed: $res')),
-                          );
-                          await _loadData();
-                        }
-                      },
-              ),
-              HubRowAction(
-                icon: Icons.edit_rounded,
-                label: 'Edit',
-                onPressed: () => _openRoutineEditor(routine),
-              ),
-            ],
-            overflowActions: [
+          ValueListenableBuilder<TaskQueueSnapshot>(
+            valueListenable: TaskQueueService().snapshotNotifier,
+            builder: (context, queueSnap, _) {
+              QueuedTaskInfo? waitingForRoutine;
+              for (final w in queueSnap.waitingTasks) {
+                if (w.routineId == routine.id) {
+                  waitingForRoutine = w;
+                  break;
+                }
+              }
+              final canAnswerInApp = waitingForRoutine != null &&
+                  waitingForRoutine.hitlOrigin == 'in_app' &&
+                  waitingForRoutine.checkpointId != null;
+
+              return CompactActionFooter(
+                actions: [
+                  if (waitingForRoutine != null)
+                    HubRowAction(
+                      icon: Icons.mark_chat_unread_outlined,
+                      label: canAnswerInApp ? 'Answer Prompt' : 'Waiting Reply',
+                      isHighlighted: true,
+                      onPressed: canAnswerInApp
+                          ? () => InAppHitlService().showPendingPrompt(
+                                waitingForRoutine!.checkpointId!,
+                              )
+                          : null,
+                    )
+                  else
+                    HubRowAction(
+                      icon: Icons.play_arrow_rounded,
+                      label: isTriggering ? 'Running...' : 'Run Now',
+                      isHighlighted: true,
+                      isLoading: isTriggering,
+                      onPressed: isTriggering
+                          ? null
+                          : () async {
+                              setState(() => _triggeringRoutineId = routine.id);
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                      'Triggering routine: "${routine.name}"...'),
+                                ),
+                              );
+                              final res = await _schedulerService.triggerRoutine(
+                                routine.id,
+                                isManual: true,
+                              );
+                              if (mounted) {
+                                setState(() => _triggeringRoutineId = null);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                      content: Text('Routine completed: $res')),
+                                );
+                                await _loadData();
+                              }
+                            },
+                    ),
+                  HubRowAction(
+                    icon: Icons.edit_rounded,
+                    label: 'Edit',
+                    onPressed: () => _openRoutineEditor(routine),
+                  ),
+                ],
+                overflowActions: [
               HubOverflowAction(
                 value: 'export',
                 icon: Icons.ios_share_rounded,
@@ -2239,16 +2384,322 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
                   routineIds: {routine.id},
                 ),
               ),
-              HubOverflowAction(
-                value: 'delete',
-                icon: Icons.delete_outline_rounded,
-                label: 'Delete Routine',
-                isDestructive: true,
-                onSelected: () => _confirmDeleteRoutine(routine),
-              ),
-            ],
+                  HubOverflowAction(
+                    value: 'delete',
+                    icon: Icons.delete_outline_rounded,
+                    label: 'Delete Routine',
+                    isDestructive: true,
+                    onSelected: () => _confirmDeleteRoutine(routine),
+                  ),
+                ],
+              );
+            },
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildLastRunStatusPill(AutonomousRoutine routine, HubPalette palette) {
+    final status = routine.lastRunStatus ?? '';
+    final bool isOk = status == 'success' || status == 'max_steps';
+    final bool isNeutral = status == 'cancelled' ||
+        status == 'postponed' ||
+        status == 'skipped' ||
+        status == 'hitl_timeout';
+    final IconData icon = isOk
+        ? Icons.check_circle_outline_rounded
+        : (isNeutral
+            ? Icons.pause_circle_outline_rounded
+            : Icons.error_outline_rounded);
+    final Color fg = isOk
+        ? palette.successFg
+        : (isNeutral ? palette.textSecondary : palette.dangerFg);
+    final Color bg = isOk
+        ? palette.successBg
+        : (isNeutral ? palette.neutralChipBg : palette.dangerBg);
+    return MicroMetaPill(
+      icon: icon,
+      label: 'Last: $status',
+      fg: fg,
+      bg: bg,
+    );
+  }
+
+  Future<void> _openReorderRoutinesSheet() async {
+    if (_routines.length < 2) return;
+    final updated = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (_) => _RoutineReorderSheet(
+        routines: _routines,
+        onSave: (orderedIds) async {
+          await _routineService.reorderRoutines(orderedIds);
+          await _loadData();
+        },
+      ),
+    );
+    if (updated == true && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Routine execution order updated'),
+        ),
+      );
+    }
+  }
+}
+
+class _RoutineReorderSheet extends StatefulWidget {
+  final List<AutonomousRoutine> routines;
+  final Future<void> Function(List<String> orderedIds) onSave;
+
+  const _RoutineReorderSheet({
+    required this.routines,
+    required this.onSave,
+  });
+
+  @override
+  State<_RoutineReorderSheet> createState() => _RoutineReorderSheetState();
+}
+
+class _RoutineReorderSheetState extends State<_RoutineReorderSheet> {
+  late final List<AutonomousRoutine> _working;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _working = List.of(widget.routines);
+  }
+
+  Future<void> _handleSave() async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    try {
+      await widget.onSave(_working.map((r) => r.id).toList());
+      if (mounted) Navigator.of(context).pop(true);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to save routine order: $e')),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = HubPalette.of(context);
+    final maxHeight = MediaQuery.of(context).size.height * 0.78;
+
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Center(
+              child: Container(
+                width: 36,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 12),
+                decoration: BoxDecoration(
+                  color: palette.borderSubtle,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            Row(
+              children: [
+                Icon(Icons.low_priority_rounded, color: palette.accentFg, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Reorder Execution Sequence',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  onPressed: _saving ? null : () => Navigator.of(context).pop(false),
+                  icon: const Icon(Icons.close_rounded, size: 20),
+                  tooltip: 'Cancel',
+                ),
+              ],
+            ),
+            Text(
+              'Drag handles to order execution priority (#1 runs first when multiple routines match a trigger or wait in queue).',
+              style: TextStyle(fontSize: 12, color: palette.textSecondary),
+            ),
+            const SizedBox(height: 12),
+            Flexible(
+              child: ReorderableListView.builder(
+                key: const Key('reorder_routines_listview'),
+                shrinkWrap: true,
+                buildDefaultDragHandles: false,
+                itemCount: _working.length,
+                onReorder: (oldIndex, newIndex) {
+                  setState(() {
+                    if (newIndex > oldIndex) newIndex -= 1;
+                    final moved = _working.removeAt(oldIndex);
+                    _working.insert(newIndex, moved);
+                  });
+                },
+                itemBuilder: (context, index) {
+                  final routine = _working[index];
+                  final triggers = routine.enabledTriggers;
+                  final triggerSummary = triggers.isEmpty
+                      ? 'Manual only'
+                      : TriggerRegistry().summarizeTrigger(triggers.first);
+
+                  return Container(
+                    key: ValueKey(routine.id),
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: palette.surfaceCard,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: palette.borderSubtle),
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          key: Key('reorder_item_rank_${routine.id}'),
+                          width: 32,
+                          height: 28,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: routine.isEnabled
+                                ? palette.accentBg
+                                : palette.neutralChipBg,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            '#${index + 1}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                              color: routine.isEnabled
+                                  ? palette.accentFg
+                                  : palette.textSecondary,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      routine.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: palette.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  if (!routine.isEnabled) ...[
+                                    const SizedBox(width: 6),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                        vertical: 1,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: palette.neutralChipBg,
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: Text(
+                                        'Paused',
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w600,
+                                          color: palette.textSecondary,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                triggerSummary,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: palette.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        ReorderableDragStartListener(
+                          index: index,
+                          child: Padding(
+                            padding: const EdgeInsets.all(6),
+                            child: Icon(
+                              Icons.drag_handle_rounded,
+                              key: Key('reorder_drag_${routine.id}'),
+                              color: palette.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(
+                  onPressed: _saving ? null : () => Navigator.of(context).pop(false),
+                  child: const Text('Cancel'),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  key: const Key('save_routine_order_button'),
+                  onPressed: _saving ? null : _handleSave,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: palette.filledPrimaryBg,
+                    foregroundColor: palette.filledPrimaryFg,
+                  ),
+                  icon: _saving
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.check_rounded, size: 17),
+                  label: Text(_saving ? 'Saving...' : 'Save Order'),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }

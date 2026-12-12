@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:developer' as developer;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/agent_action.dart';
+import 'agent_tool_registry.dart';
 
 class AiResponse {
   final String content;
@@ -221,12 +223,14 @@ class AiService {
         (code >= 97 && code <= 102);
   }
 
-  /// Removes JS comments and trailing commas outside strings, and escapes raw
-  /// control characters and invalid backslashes inside strings.
+  /// Removes JS comments and trailing commas outside strings, quotes bare
+  /// unquoted string values after `:`, and escapes raw control characters and
+  /// invalid backslashes inside strings.
   static String _sanitizeJsonSyntax(String input) {
     final out = StringBuffer();
     var inString = false;
     var escaped = false;
+    var justSawColon = false;
 
     for (var i = 0; i < input.length; i++) {
       final ch = input[i];
@@ -296,6 +300,49 @@ class AiService {
         continue;
       }
 
+      if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+        out.write(ch);
+        continue;
+      }
+
+      if (justSawColon) {
+        justSawColon = false;
+        if (ch != '"' &&
+            ch != '{' &&
+            ch != '[' &&
+            ch != '}' &&
+            ch != ']' &&
+            ch != ',') {
+          final primLen = _matchJsonPrimitiveLength(input, i);
+          if (primLen > 0) {
+            out.write(input.substring(i, i + primLen));
+            i += primLen - 1;
+            continue;
+          }
+
+          if (ch == "'") {
+            final sqEnd = _findSingleQuotedEnd(input, i);
+            if (sqEnd != -1) {
+              final inner = input
+                  .substring(i + 1, sqEnd)
+                  .replaceAll("\\'", "'");
+              out.write(jsonEncode(inner));
+              i = sqEnd;
+              continue;
+            }
+          }
+
+          final bareEnd = _findUnquotedValueEnd(input, i);
+          var rawVal = input.substring(i, bareEnd).trimRight();
+          if (rawVal.endsWith('"') && '"'.allMatches(rawVal).length == 1) {
+            rawVal = rawVal.substring(0, rawVal.length - 1).trimRight();
+          }
+          out.write(jsonEncode(rawVal));
+          i = bareEnd - 1;
+          continue;
+        }
+      }
+
       // Skip trailing commas before closing '}' or ']'
       if (ch == ',') {
         var look = i + 1;
@@ -328,6 +375,8 @@ class AiService {
 
       if (ch == '"') {
         inString = true;
+      } else if (ch == ':') {
+        justSawColon = true;
       }
       out.write(ch);
     }
@@ -336,6 +385,150 @@ class AiService {
       out.write('\\\\');
     }
     return out.toString();
+  }
+
+  static int _skipWsAndComments(String input, int idx) {
+    var look = idx;
+    while (look < input.length) {
+      final ch = input[look];
+      if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+        look++;
+      } else if (ch == '/' &&
+          look + 1 < input.length &&
+          input[look + 1] == '/') {
+        look += 2;
+        while (look < input.length && input[look] != '\n') {
+          look++;
+        }
+      } else if (ch == '/' &&
+          look + 1 < input.length &&
+          input[look + 1] == '*') {
+        look += 2;
+        while (look + 1 < input.length &&
+            !(input[look] == '*' && input[look + 1] == '/')) {
+          look++;
+        }
+        look = (look + 1 < input.length) ? look + 2 : input.length;
+      } else {
+        break;
+      }
+    }
+    return look;
+  }
+
+  static bool _looksLikeObjectKeyStart(String input, int quoteIdx) {
+    if (quoteIdx >= input.length || input[quoteIdx] != '"') return false;
+    var escaped = false;
+    for (var k = quoteIdx + 1; k < input.length; k++) {
+      final ch = input[k];
+      if (escaped) {
+        escaped = false;
+      } else if (ch == '\\') {
+        escaped = true;
+      } else if (ch == '\n' || ch == '\r') {
+        return false;
+      } else if (ch == '"') {
+        final after = _skipWsAndComments(input, k + 1);
+        return after < input.length && input[after] == ':';
+      }
+    }
+    return false;
+  }
+
+  static int _matchJsonPrimitiveLength(String input, int start) {
+    int? len;
+    if (input.startsWith('true', start)) {
+      len = 4;
+    } else if (input.startsWith('false', start)) {
+      len = 5;
+    } else if (input.startsWith('null', start)) {
+      len = 4;
+    } else {
+      final numMatch = RegExp(
+        r'-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?',
+      ).matchAsPrefix(input, start);
+      if (numMatch != null) {
+        len = numMatch.end - start;
+      }
+    }
+    if (len == null || len == 0) return 0;
+
+    var after = start + len;
+    while (after < input.length &&
+        (input[after] == ' ' || input[after] == '\t')) {
+      after++;
+    }
+    if (after >= input.length) return len;
+    final boundary = input[after];
+    if (boundary == ',' || boundary == '}' || boundary == ']') {
+      return len;
+    }
+    if (boundary == '/' &&
+        after + 1 < input.length &&
+        (input[after + 1] == '/' || input[after + 1] == '*')) {
+      return len;
+    }
+    if (boundary == '\n' || boundary == '\r') {
+      final next = _skipWsAndComments(input, after);
+      if (next >= input.length ||
+          input[next] == '}' ||
+          input[next] == ']' ||
+          input[next] == ',' ||
+          (input[next] == '"' && _looksLikeObjectKeyStart(input, next))) {
+        return len;
+      }
+    }
+    return 0;
+  }
+
+  static int _findSingleQuotedEnd(String input, int start) {
+    var escaped = false;
+    for (var k = start + 1; k < input.length; k++) {
+      final ch = input[k];
+      if (escaped) {
+        escaped = false;
+      } else if (ch == '\\') {
+        escaped = true;
+      } else if (ch == '\n' || ch == '\r') {
+        return -1;
+      } else if (ch == "'") {
+        return k;
+      }
+    }
+    return -1;
+  }
+
+  static int _findUnquotedValueEnd(String input, int start) {
+    for (var k = start; k < input.length; k++) {
+      final ch = input[k];
+      if (ch == '\n' || ch == '\r') {
+        final next = _skipWsAndComments(input, k + 1);
+        if (next >= input.length ||
+            input[next] == '}' ||
+            input[next] == ']' ||
+            (input[next] == '"' && _looksLikeObjectKeyStart(input, next))) {
+          return k;
+        }
+      } else if (ch == ',') {
+        final next = _skipWsAndComments(input, k + 1);
+        if (next >= input.length ||
+            input[next] == '}' ||
+            input[next] == ']' ||
+            (input[next] == '"' && _looksLikeObjectKeyStart(input, next))) {
+          return k;
+        }
+      } else if (ch == '}' || ch == ']') {
+        final next = _skipWsAndComments(input, k + 1);
+        if (next >= input.length ||
+            input[next] == ',' ||
+            input[next] == '}' ||
+            input[next] == ']' ||
+            (input[next] == '"' && _looksLikeObjectKeyStart(input, next))) {
+          return k;
+        }
+      }
+    }
+    return input.length;
   }
 
   static bool _isWhitespaceOrCommentStart(String text, int index) {
@@ -509,6 +702,7 @@ class AiService {
   int _maxTokens = 1024;
   bool _useScreenCompression = true;
   bool _useSystemPrompt = true;
+  bool _enableVerbosePromptTrace = false;
   final List<Map<String, String>> _conversationHistory = [];
 
   static const String _systemPrompt = '''
@@ -531,15 +725,16 @@ SIMPLE ACTIONS (single step only):
 - press_back: {} - Press the back button
 - lock_screen: {} - Lock the phone screen (ONLY use when the user deliberately asks to lock the phone)
 - take_screenshot: {} - Captures the current screen and shares it as an image
-- send_media: {"media_type": "photo|video|document|any", "query": "optional keyword or filename", "latest": true} - Finds a matching photo, video, or file on the phone to send back
+- send_media: {"media_type": "photo|video|document|audio|any", "query": "optional keyword or filename", "latest": true} - Finds a matching photo, video, audio, or file on the phone to send back
 
 MULTI-STEP TASK (for anything that requires more than one action):
-- execute_task: {"goal": "description of the full task"} - Automatically reads screen, taps, scrolls, types step by step
+- execute_task: {"goal": "description of the full task"} - Automatically combines native tools (camera photo, audio recording, filesystem read/write/list, flashlight, telemetry, location, notifications, SMS, call log, clipboard, media delivery) AND screen UI automation step by step
 
 CRITICAL RULES:
-1. If the user request contains "and" or involves MULTIPLE steps (open + search, open + send, open + find, etc.), you MUST use execute_task. NEVER use open_app for these.
-2. execute_task handles everything: opening apps, finding elements, clicking, typing, scrolling, and reading screen information.
+1. If the user request contains "and" or involves MULTIPLE steps (e.g., take a photo and share with me, read a file and summarize, open + search, open + send), you MUST use execute_task. NEVER use open_app for these.
+2. execute_task handles everything: native hardware/camera/file tools, delivering media back to the originating chat channel, opening apps, finding elements, clicking, typing, scrolling, and reading screen information.
 3. If the request matches any ACTIVE PERSONA CUSTOM SKILLS listed below, ALWAYS use execute_task with a clear goal so the skill recipe executes.
+4. When the user asks to "share with me" or "send me" media/files without naming WhatsApp or another external app, respond via the originating channel context rather than opening external share sheets.
 
 Examples of when to use execute_task:
 - "Create a new alarm for 7 AM" → execute_task with goal "Create a new alarm for 7 AM"
@@ -572,6 +767,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     _maxTokens = prefs.getInt('api_max_tokens') ?? 1024;
     _useScreenCompression = prefs.getBool('api_use_screen_compression') ?? true;
     _useSystemPrompt = prefs.getBool('api_use_system_prompt') ?? true;
+    _enableVerbosePromptTrace = prefs.getBool('api_verbose_prompt_trace') ?? false;
   }
 
   Future<void> saveSettings({
@@ -617,6 +813,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     required int maxTokens,
     required bool useScreenCompression,
     required bool useSystemPrompt,
+    bool? enableVerbosePromptTrace,
   }) async {
     final prefs = await SharedPreferences.getInstance();
     _temperature = temperature;
@@ -627,6 +824,16 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     await prefs.setInt('api_max_tokens', maxTokens);
     await prefs.setBool('api_use_screen_compression', useScreenCompression);
     await prefs.setBool('api_use_system_prompt', useSystemPrompt);
+    if (enableVerbosePromptTrace != null) {
+      _enableVerbosePromptTrace = enableVerbosePromptTrace;
+      await prefs.setBool('api_verbose_prompt_trace', enableVerbosePromptTrace);
+    }
+  }
+
+  Future<void> saveVerbosePromptTrace(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    _enableVerbosePromptTrace = enabled;
+    await prefs.setBool('api_verbose_prompt_trace', enabled);
   }
 
   bool get isConfigured => _apiKey != null && _apiKey!.isNotEmpty;
@@ -640,6 +847,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
   int get maxTokens => _maxTokens;
   bool get useScreenCompression => _useScreenCompression;
   bool get useSystemPrompt => _useSystemPrompt;
+  bool get enableVerbosePromptTrace => _enableVerbosePromptTrace;
 
   int get _effectiveMaxTokens {
     // GLM is a reasoning model. With the app's 1,024-token default it can
@@ -667,6 +875,12 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     String? ecosystemContext,
   }) {
     final buf = StringBuffer(basePrompt);
+    if (basePrompt == _systemPrompt) {
+      buf.write(
+        '\n\nEXTENDED SINGLE-STEP TOOLS (also available inside execute_task):\n'
+        '${AgentToolRegistry().buildSingleStepToolsPrompt()}',
+      );
+    }
     if (appendix != null && appendix.trim().isNotEmpty) {
       buf.write('\n\nACTIVE PERSONA INSTRUCTIONS:\n${appendix.trim()}');
     }
@@ -975,6 +1189,17 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     }
   }
 
+  static const Object _cancelCheckZoneKey = #privateAgentAiCancelCheck;
+
+  /// Runs [body] with a cancellation predicate visible to [sendTaskMessage]
+  /// retry loops without altering subclass method signatures.
+  static R runWithCancellationCheck<R>(
+    bool Function() isCancelled,
+    R Function() body,
+  ) {
+    return runZoned(body, zoneValues: {_cancelCheckZoneKey: isCancelled});
+  }
+
   /// Send a stateless task execution or generation message.
   Future<AiResponse> sendTaskMessage(
     String systemPrompt,
@@ -986,10 +1211,15 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
       throw Exception('API Key is not configured. Please go to Settings.');
     }
 
+    final isCancelled =
+        Zone.current[_cancelCheckZoneKey] as bool Function()?;
     int maxRetries = 4;
     int currentTry = 0;
 
     while (true) {
+      if (isCancelled?.call() == true) {
+        throw Exception('Task cancelled by user.');
+      }
       try {
         currentTry++;
         final messages = [
@@ -998,6 +1228,13 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         ];
 
         final requestUrl = _resolveCompletionsUrl();
+        if (_enableVerbosePromptTrace) {
+          developer.log(
+            'Task AI Request [model=$_model, systemEnabled=$_useSystemPrompt]:\n'
+            '--- SYSTEM ---\n$systemPrompt\n--- USER ---\n$prompt',
+            name: 'AiService',
+          );
+        }
         final client = http.Client();
         http.Response response;
         try {
@@ -1067,8 +1304,17 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         if (usage is Map && usage['total_tokens'] is num) {
           tokens = (usage['total_tokens'] as num).toInt();
         }
+        if (_enableVerbosePromptTrace) {
+          developer.log(
+            'Task AI Response [tokens=$tokens, finish=${finishReason ?? "unknown"}]:\n$content',
+            name: 'AiService',
+          );
+        }
         return AiResponse(content, tokens, finishReason: finishReason);
       } catch (e) {
+        if (isCancelled?.call() == true) {
+          rethrow;
+        }
         if (currentTry > maxRetries) {
           if (e is Exception) rethrow;
           throw Exception('Network error after $maxRetries retries: $e');
@@ -1078,7 +1324,12 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
           'API call failed ($e), retrying $currentTry/$maxRetries in $delaySeconds seconds...',
           name: 'PrivateAgent',
         );
-        await Future.delayed(Duration(seconds: delaySeconds));
+        for (int s = 0; s < delaySeconds * 4; s++) {
+          if (isCancelled?.call() == true) {
+            throw Exception('Task cancelled by user.');
+          }
+          await Future.delayed(const Duration(milliseconds: 250));
+        }
       }
     }
   }

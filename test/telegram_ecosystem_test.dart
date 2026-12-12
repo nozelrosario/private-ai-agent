@@ -9,15 +9,21 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:private_agent/models/agent_action.dart';
 import 'package:private_agent/models/agent_persona.dart';
+import 'package:private_agent/models/agent_tool.dart';
 import 'package:private_agent/models/autonomous_routine.dart';
 import 'package:private_agent/models/custom_skill.dart';
+import 'package:private_agent/models/hitl_request.dart';
 import 'package:private_agent/services/action_handler.dart';
 import 'package:private_agent/services/ai_service.dart';
 import 'package:private_agent/services/app_launcher_service.dart';
 import 'package:private_agent/services/custom_skill_service.dart';
+import 'package:private_agent/services/device_tools_service.dart';
+import 'package:private_agent/services/hardware_settings_service.dart';
+import 'package:private_agent/services/hitl_settings_service.dart';
 import 'package:private_agent/services/persona_memory_service.dart';
 import 'package:private_agent/services/persona_router_service.dart';
 import 'package:private_agent/services/persona_service.dart';
+import 'package:private_agent/services/routine_scheduler_service.dart';
 import 'package:private_agent/services/routine_service.dart';
 import 'package:private_agent/services/screen_automation_service.dart';
 import 'package:private_agent/services/shizuku_service.dart';
@@ -43,9 +49,12 @@ class _RecordedTelegramCall {
 
 class _FakeTelegramHttpClient extends http.BaseClient {
   final List<_RecordedTelegramCall> calls;
+  final int Function()? nextMessageId;
   int _nextMessageId = 500;
+  int failSendMessageCount = 0;
+  int failStatusCode = 500;
 
-  _FakeTelegramHttpClient(this.calls);
+  _FakeTelegramHttpClient(this.calls, {this.nextMessageId});
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
@@ -83,10 +92,20 @@ class _FakeTelegramHttpClient extends http.BaseClient {
       );
     }
 
-    _nextMessageId++;
+    final msgId = nextMessageId != null ? nextMessageId!() : ++_nextMessageId;
+    if (endpoint == 'sendMessage' && failSendMessageCount > 0) {
+      failSendMessageCount--;
+      return http.StreamedResponse(
+        Stream<List<int>>.value(
+          utf8.encode(jsonEncode({'ok': false, 'description': 'transient'})),
+        ),
+        failStatusCode,
+        headers: {'content-type': 'application/json'},
+      );
+    }
     final payload = jsonEncode({
       'ok': true,
-      'result': {'message_id': _nextMessageId},
+      'result': {'message_id': msgId},
     });
     return http.StreamedResponse(
       Stream<List<int>>.value(utf8.encode(payload)),
@@ -337,9 +356,13 @@ void main() {
     TaskQueueService().configureForTest(
       startupDelayGenerator: () => Duration.zero,
     );
+    RoutineSchedulerService().resetTriggerStateForTest();
+    TelegramService.resetRoutineNotificationsForTest();
   });
 
   tearDown(() async {
+    TelegramService.resetRoutineNotificationsForTest();
+    RoutineSchedulerService().resetTriggerStateForTest();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(accessibilityChannel, null);
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -972,5 +995,649 @@ void main() {
 
       expect(result, 'Alice asked: "Lunch at 1pm tomorrow?" in WhatsApp.');
     });
+  });
+
+  group('Routine Telegram Notifications & Granularity Levels', () {
+    test(
+      'notifyRoutineActivity reloads SharedPreferences for native-saved chatId and retries transient 500',
+      () async {
+        SharedPreferences.setMockInitialValues({
+          'telegram_enabled': true,
+          'telegram_bot_token': 'NATIVE_SYNC_TOKEN',
+        });
+        final stalePrefs = await SharedPreferences.getInstance();
+        expect(stalePrefs.getString('telegram_last_chat_id'), isNull);
+
+        // Simulate native Kotlin writing chat ID directly to storage while Dart holds cached prefs
+        SharedPreferences.setMockInitialValues({
+          'telegram_enabled': true,
+          'telegram_bot_token': 'NATIVE_SYNC_TOKEN',
+          'telegram_last_chat_id': '99887766',
+        });
+
+        final calls = <_RecordedTelegramCall>[];
+        final fakeClient = _FakeTelegramHttpClient(calls)
+          ..failSendMessageCount = 1;
+        TelegramService.routineNotifyRetryDelay = Duration.zero;
+        TelegramService.routineNotifyClientFactoryForTest = () => fakeClient;
+
+        await TelegramService.notifyRoutineActivity(
+          routineName: 'Morning Digest',
+          event: 'triggered',
+          notifyLevel: RoutineTelegramNotifyLevel.basic,
+          goalPrompt: 'Summarize unread notifications',
+          triggerType: 'new_notification',
+        );
+
+        expect(calls.length, 2);
+        expect(calls.first.endpoint, 'sendMessage');
+        expect(calls.last.jsonBody?['chat_id'], '99887766');
+        expect(
+          calls.last.jsonBody?['text'].toString(),
+          allOf(contains('Triggered'), contains('Morning Digest')),
+        );
+      },
+    );
+
+    test(
+      'shouldEmitProgressForLevel and notifyRoutineProgress enforce off/basic/important/detailed filtering',
+      () async {
+        SharedPreferences.setMockInitialValues({
+          'telegram_enabled': true,
+          'telegram_bot_token': 'PROGRESS_TOKEN',
+          'telegram_last_chat_id': '445566',
+        });
+
+        final calls = <_RecordedTelegramCall>[];
+        TelegramService.routineNotifyClientFactoryForTest =
+            () => _FakeTelegramHttpClient(calls);
+
+        const updates = [
+          RoutineProgressUpdate(
+            step: 0,
+            maxSteps: 10,
+            kind: 'skill_matched',
+            message: 'Matched skill "WhatsApp Reply" (3 steps)',
+          ),
+          RoutineProgressUpdate(
+            step: 1,
+            maxSteps: 10,
+            kind: 'phase',
+            message: 'Asking AI for next action',
+          ),
+          RoutineProgressUpdate(
+            step: 1,
+            maxSteps: 10,
+            kind: 'action',
+            action: 'scroll',
+            params: {'direction': 'down'},
+            reasoning: 'Scrolling down chat list',
+            message: 'Scroll down -> succeeded',
+            success: true,
+            llmDurationMs: 1200,
+          ),
+          RoutineProgressUpdate(
+            step: 2,
+            maxSteps: 10,
+            kind: 'action',
+            action: 'type_text',
+            params: {'text': 'Hello Alice'},
+            reasoning: 'Sending reply to Alice',
+            message: 'Type "Hello Alice" -> succeeded',
+            success: true,
+            llmDurationMs: 1400,
+          ),
+          RoutineProgressUpdate(
+            step: 3,
+            maxSteps: 10,
+            kind: 'action',
+            action: 'scroll',
+            params: {'direction': 'down'},
+            reasoning: 'Scroll failed to advance',
+            message: 'Scroll down -> failed',
+            success: false,
+            llmDurationMs: 900,
+          ),
+          RoutineProgressUpdate(
+            step: 3,
+            maxSteps: 10,
+            kind: 'recovery',
+            message: 'Recovering: Press back',
+          ),
+          RoutineProgressUpdate(
+            step: 4,
+            maxSteps: 10,
+            kind: 'evaluator',
+            message: 'Evaluator check: success criteria not yet met',
+            reasoning: 'Need to return to inbox',
+            llmDurationMs: 800,
+          ),
+          RoutineProgressUpdate(
+            step: 5,
+            maxSteps: 10,
+            kind: 'action',
+            action: 'done',
+            message: 'Replied to Alice.',
+            success: true,
+          ),
+        ];
+
+        AutonomousRoutine routineWithLevel(RoutineTelegramNotifyLevel level) =>
+            AutonomousRoutine(
+              id: 'r_${level.name}',
+              name: 'Level ${level.shortLabel}',
+              description: '',
+              personaId: 'general_assistant',
+              goalPrompt: 'Test goal',
+              successCriteria: 'Done',
+              telegramNotifyLevel: level,
+            );
+
+        // 1. Off and Basic emit 0 progress steps
+        for (final level in [
+          RoutineTelegramNotifyLevel.off,
+          RoutineTelegramNotifyLevel.basic,
+        ]) {
+          final routine = routineWithLevel(level);
+          for (final u in updates) {
+            expect(
+              TelegramService.shouldEmitProgressForLevel(level, u),
+              isFalse,
+            );
+            await TelegramService.notifyRoutineProgress(
+              routine: routine,
+              update: u,
+            );
+          }
+          expect(calls, isEmpty);
+        }
+
+        // 2. Important: skill_matched, type_text, failed scroll, recovery (4 updates)
+        final importantRoutine =
+            routineWithLevel(RoutineTelegramNotifyLevel.important);
+        for (final u in updates) {
+          await TelegramService.notifyRoutineProgress(
+            routine: importantRoutine,
+            update: u,
+          );
+        }
+        expect(calls.length, 4);
+        final importantTexts =
+            calls.map((c) => c.jsonBody!['text'].toString()).toList();
+        expect(importantTexts[0], contains('Matched skill "WhatsApp Reply"'));
+        expect(importantTexts[1], contains('Type "Hello Alice"'));
+        expect(importantTexts[1], isNot(contains('Sending reply to Alice')));
+        expect(importantTexts[2], contains('Scroll down — FAILED'));
+        expect(importantTexts[3], contains('Recovering: Press back'));
+
+        // 3. Detailed: emits all 8 updates with reasoning and LLM duration badge
+        calls.clear();
+        final detailedRoutine =
+            routineWithLevel(RoutineTelegramNotifyLevel.detailed);
+        for (final u in updates) {
+          await TelegramService.notifyRoutineProgress(
+            routine: detailedRoutine,
+            update: u,
+          );
+        }
+        expect(calls.length, updates.length);
+        final detailedTexts =
+            calls.map((c) => c.jsonBody!['text'].toString()).toList();
+        expect(detailedTexts[1], contains('Asking AI for next action'));
+        expect(
+          detailedTexts[3],
+          allOf(
+            contains('Type "Hello Alice"'),
+            contains('(1.4s LLM)'),
+            contains('Sending reply to Alice'),
+          ),
+        );
+        expect(detailedTexts[6], contains('Evaluator check'));
+        expect(detailedTexts[7], contains('Signal done'));
+      },
+    );
+
+    test(
+      'RoutineSchedulerService gates triggered lifecycle and step updates by routine.telegramNotifyLevel',
+      () async {
+        SharedPreferences.setMockInitialValues({
+          'telegram_enabled': true,
+          'telegram_bot_token': 'SCHED_TOKEN',
+          'telegram_last_chat_id': '334455',
+        });
+
+        final calls = <_RecordedTelegramCall>[];
+        TelegramService.routineNotifyClientFactoryForTest =
+            () => _FakeTelegramHttpClient(calls);
+
+        const offRoutine = AutonomousRoutine(
+          id: 'sched_tg_off',
+          name: 'Quiet Routine',
+          description: '',
+          personaId: 'general_assistant',
+          goalPrompt: 'Run quietly',
+          successCriteria: 'Done',
+          telegramNotifyLevel: RoutineTelegramNotifyLevel.off,
+        );
+        const importantRoutine = AutonomousRoutine(
+          id: 'sched_tg_important',
+          name: 'Notified Routine',
+          description: '',
+          personaId: 'general_assistant',
+          goalPrompt: 'Check messages',
+          successCriteria: 'Done',
+          telegramNotifyLevel: RoutineTelegramNotifyLevel.important,
+        );
+
+        RoutineService().configureForTest(
+          initialRoutines: const [offRoutine, importantRoutine],
+          directoryProvider: () async => tempDir,
+          skipDiskIo: true,
+        );
+
+        await RoutineSchedulerService().init(
+          onExecuteRoutineWithTrigger: (
+            routine, {
+            wasLockedInitially = false,
+            triggerType,
+            triggerPayload,
+          }) async {
+            RoutineSchedulerService().emitRoutineProgress(
+              routine,
+              const RoutineProgressUpdate(
+                step: 1,
+                maxSteps: 5,
+                kind: 'phase',
+                message: 'Asking AI for next action',
+              ),
+            );
+            RoutineSchedulerService().emitRoutineProgress(
+              routine,
+              const RoutineProgressUpdate(
+                step: 1,
+                maxSteps: 5,
+                kind: 'action',
+                action: 'open_app',
+                params: {'app_name': 'WhatsApp'},
+                message: 'Open app "WhatsApp" -> succeeded',
+                success: true,
+              ),
+            );
+            return 'All caught up.';
+          },
+        );
+
+        // Automated trigger with telegramNotifyLevel == off -> 0 calls
+        await RoutineSchedulerService().triggerRoutine(
+          offRoutine.id,
+          isManual: false,
+          triggerType: 'new_notification',
+        );
+        await TelegramService.flushRoutineNotificationQueueForTest();
+        expect(calls, isEmpty);
+
+        // Automated trigger with telegramNotifyLevel == important -> Triggered + Open app + Completed (phase skipped)
+        await RoutineSchedulerService().triggerRoutine(
+          importantRoutine.id,
+          isManual: false,
+          triggerType: 'new_notification',
+        );
+        await TelegramService.flushRoutineNotificationQueueForTest();
+
+        expect(calls.length, 3);
+        final texts = calls.map((c) => c.jsonBody!['text'].toString()).toList();
+        expect(texts[0], allOf(contains('Triggered'), contains('Notified Routine')));
+        expect(texts[1], contains('Open app "WhatsApp"'));
+        expect(texts[2], allOf(contains('Completed'), contains('All caught up.')));
+      },
+    );
+
+    test(
+      'handleIncomingCallbackForTest persists chatId and sendRoutineTestMessage validates & delivers',
+      () async {
+        final calls = <_RecordedTelegramCall>[];
+        TelegramService.routineNotifyClientFactoryForTest =
+            () => _FakeTelegramHttpClient(calls);
+
+        final missingToken = await TelegramService.sendRoutineTestMessage();
+        expect(missingToken.ok, isFalse);
+        expect(missingToken.statusMessage, contains('Bot Token'));
+
+        final missingChat = await TelegramService.sendRoutineTestMessage(
+          botTokenOverride: 'CB_TOKEN',
+        );
+        expect(missingChat.ok, isFalse);
+        expect(missingChat.statusMessage, contains('Chat ID'));
+
+        final telegram = TelegramService(
+          ActionHandler(),
+          _FakeEcosystemAiService(),
+          clientFactory: () => _FakeTelegramHttpClient(calls),
+        )..configureForTest(botToken: 'CB_TOKEN');
+        addTearDown(telegram.dispose);
+
+        await telegram.handleIncomingCallbackForTest(
+          'cb_persist_1',
+          '777111222',
+          'msg_99',
+          'routine_toggle:routine_morning_brief',
+        );
+
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getString('telegram_last_chat_id'), '777111222');
+
+        final testResult = await TelegramService.sendRoutineTestMessage();
+        expect(testResult.ok, isTrue);
+        expect(
+          calls.last.jsonBody?['chat_id'],
+          '777111222',
+        );
+        expect(
+          calls.last.jsonBody?['text'].toString(),
+          contains('routine notifications are connected'),
+        );
+      },
+    );
+
+    test(
+      'Telegram HITL multi-checkpoint reply_to_message routing, hitl_choice, sensitive redaction, hitlOnly & screenshot toggle',
+      () async {
+        final calls = <_RecordedTelegramCall>[];
+        SharedPreferences.setMockInitialValues({
+          'telegram_enabled': true,
+          'telegram_bot_token': 'HITL_TOKEN',
+          'telegram_last_chat_id': 'hitl_chat',
+        });
+        TelegramService.routineNotifyClientFactoryForTest =
+            () => _FakeTelegramHttpClient(calls);
+        TelegramService.resetRoutineNotificationsForTest();
+        HitlSettingsService().configureForTest(
+          timeoutMinutes: 10,
+          allowScreenshots: false,
+        );
+
+        // 1. hitlOnly suppresses automated lifecycle/progress notifications
+        await TelegramService.notifyRoutineActivity(
+          routineName: 'OTP Helper',
+          event: 'triggered',
+          notifyLevel: RoutineTelegramNotifyLevel.hitlOnly,
+        );
+        await TelegramService.notifyRoutineActivity(
+          routineName: 'OTP Helper',
+          event: 'completed',
+          notifyLevel: RoutineTelegramNotifyLevel.hitlOnly,
+        );
+        await TelegramService.flushRoutineNotificationQueueForTest();
+        expect(calls, isEmpty);
+        expect(
+          TelegramService.shouldEmitProgressForLevel(
+            RoutineTelegramNotifyLevel.hitlOnly,
+            const RoutineProgressUpdate(
+              step: 1,
+              maxSteps: 5,
+              kind: 'action',
+              action: 'open_app',
+              message: 'Opened app',
+              success: true,
+            ),
+          ),
+          isFalse,
+        );
+
+        int sharedMsgSeq = 500;
+        final telegram = TelegramService(
+          ActionHandler(),
+          _FakeEcosystemAiService(),
+          clientFactory: () => _FakeTelegramHttpClient(
+            calls,
+            nextMessageId: () => ++sharedMsgSeq,
+          ),
+        )..configureForTest(
+            botToken: 'HITL_TOKEN',
+            lastActiveChatId: 'hitl_chat',
+          );
+        addTearDown(telegram.dispose);
+
+        // 2. Concurrent checkpoints + reply_to_message targeted resolution
+        final fOtp = telegram.requestHumanInput(
+          HumanInputRequest(
+            id: 'req_otp_1',
+            question: 'Enter 6-digit OTP',
+            inputType: HumanInputType.text,
+            includeScreenshot: true,
+            screenshotBase64: base64Encode([1, 2, 3, 4]),
+            sensitive: true,
+            taskTitle: 'Bank Transfer',
+          ),
+        );
+        await Future.delayed(const Duration(milliseconds: 20));
+        // allowScreenshots == false -> NO sendPhoto call uploaded!
+        expect(calls.where((c) => c.endpoint == 'sendPhoto'), isEmpty);
+        expect(calls.length, 1);
+        final otpMsgId = '501'; // _FakeTelegramHttpClient first id = 501
+
+        final fChoice = telegram.requestHumanInput(
+          HumanInputRequest(
+            id: 'req_choice_2',
+            question: 'Which inbox?',
+            inputType: HumanInputType.choice,
+            options: const ['Work Email', 'Personal Email'],
+            taskTitle: 'Send Summary',
+          ),
+        );
+        await Future.delayed(const Duration(milliseconds: 20));
+        expect(telegram.openCheckpointCount, 2);
+
+        // Swipe-reply specifically to OTP message ID (first checkpoint!)
+        await telegram.handleIncomingMessageForTest(
+          'hitl_chat',
+          '847291',
+          messageId: 'in_otp_reply',
+          replyToMessageId: otpMsgId,
+        );
+        final otpResp = await fOtp;
+        expect(otpResp.answered, isTrue);
+        expect(otpResp.value, '847291');
+        expect(telegram.openCheckpointCount, 1);
+        // Secret must NEVER be echoed back in outgoing Telegram ack/edit!
+        for (final c in calls) {
+          expect(c.jsonBody?['text']?.toString() ?? '', isNot(contains('847291')));
+        }
+
+        // Resolve choice checkpoint via inline callback button
+        await telegram.handleIncomingCallbackForTest(
+          'cb_choice_1',
+          'hitl_chat',
+          '502',
+          'hitl_choice:req_choice_2:1',
+        );
+        final choiceResp = await fChoice;
+        expect(choiceResp.answered, isTrue);
+        expect(choiceResp.value, 'Personal Email');
+        expect(telegram.openCheckpointCount, 0);
+
+        // 3. Enabling screenshots allows sendPhoto in sendHumanNotification
+        HitlSettingsService().configureForTest(allowScreenshots: true);
+        final notifyOk = await telegram.sendHumanNotification(
+          HumanNotificationRequest(
+            message: 'Uploaded receipt',
+            includeScreenshot: true,
+            screenshotBase64: base64Encode([9, 8, 7]),
+            taskTitle: 'Expenses',
+          ),
+        );
+        expect(notifyOk, isTrue);
+        expect(calls.where((c) => c.endpoint == 'sendPhoto').length, 1);
+      },
+    );
+  });
+
+  group('Telegram Native Audio, Routine Media & Attachment Deduplication', () {
+    test(
+      'sendAudioFile hits sendAudio endpoint and notifyRoutineMedia gates by notifyLevel',
+      () async {
+        SharedPreferences.setMockInitialValues({
+          'telegram_enabled': true,
+          'telegram_bot_token': 'MEDIA_TOKEN',
+          'telegram_last_chat_id': '889900',
+        });
+
+        final calls = <_RecordedTelegramCall>[];
+        final telegram = TelegramService(
+          ActionHandler(),
+          _FakeEcosystemAiService(),
+          clientFactory: () => _FakeTelegramHttpClient(calls),
+        )..configureForTest(botToken: 'MEDIA_TOKEN', lastActiveChatId: '889900');
+        addTearDown(telegram.dispose);
+
+        final audioFile = File('${tempDir.path}/clip.m4a');
+        await audioFile.writeAsBytes([1, 2, 3, 4, 5, 6]);
+        final audioOk = await telegram.sendAudioFile(
+          '889900',
+          audioFile.path,
+          caption: 'Voice note',
+        );
+        expect(audioOk, isTrue);
+        final audioCall = calls.lastWhere((c) => c.endpoint == 'sendAudio');
+        expect(audioCall.fields['chat_id'], '889900');
+        expect(audioCall.fields['caption'], 'Voice note');
+        expect(audioCall.fileSizes['audio'], 6);
+
+        calls.clear();
+
+        // Off level blocks notifyRoutineMedia
+        const offRoutine = AutonomousRoutine(
+          id: 'r_media_off',
+          name: 'Quiet Media',
+          description: '',
+          personaId: 'general_assistant',
+          goalPrompt: 'Take photo',
+          successCriteria: 'Done',
+          telegramNotifyLevel: RoutineTelegramNotifyLevel.off,
+        );
+        final skipped = await TelegramService.notifyRoutineMedia(
+          routine: offRoutine,
+          attachment: TaskAttachment(
+            path: sampleMediaFile.path,
+            fileName: 'vacation_sunset.jpg',
+            mediaType: 'photo',
+            sourceTool: 'deliver_media',
+          ),
+        );
+        expect(skipped, isFalse);
+        expect(calls.where((c) => c.endpoint == 'sendPhoto'), isEmpty);
+
+        // Important level permits notifyRoutineMedia
+        const importantRoutine = AutonomousRoutine(
+          id: 'r_media_important',
+          name: 'Camera Routine',
+          description: '',
+          personaId: 'general_assistant',
+          goalPrompt: 'Take photo',
+          successCriteria: 'Done',
+          telegramNotifyLevel: RoutineTelegramNotifyLevel.important,
+        );
+        final sent = await TelegramService.notifyRoutineMedia(
+          routine: importantRoutine,
+          attachment: TaskAttachment(
+            path: sampleMediaFile.path,
+            fileName: 'vacation_sunset.jpg',
+            mediaType: 'photo',
+            caption: 'Routine photo',
+            sourceTool: 'deliver_media',
+          ),
+        );
+        expect(sent, isTrue);
+        expect(calls.where((c) => c.endpoint == 'sendPhoto').length, 1);
+      },
+    );
+
+    test(
+      'ActionHandler execute_task propagates attachments and Telegram deduplicates deliveredLive uploads',
+      () async {
+        HardwareSettingsService().configureForTest(
+          allowBackgroundCamera: true,
+          skipDiskIo: true,
+        );
+        DeviceToolsService().configureForTest(
+          handler: (method, args) async {
+            if (method == 'takePhoto') {
+              return {
+                'success': true,
+                'path': sampleMediaFile.path,
+                'fileName': 'vacation_sunset.jpg',
+                'lens': 'back',
+                'sizeBytes': 8,
+              };
+            }
+            return {'success': true};
+          },
+        );
+        addTearDown(() => DeviceToolsService().configureForTest(handler: null));
+
+        await PersonaService().setAutoPersonaMode(false);
+        await PersonaService().setActivePersona('general_assistant');
+
+        int taskStep = 0;
+        final ai = _FakeEcosystemAiService(
+          chatResponder: ({
+            required message,
+            systemPromptAppendix,
+            memoryContext,
+            ecosystemContext,
+            historyOverride,
+          }) =>
+              jsonEncode({
+                'action': 'execute_task',
+                'params': {'goal': message},
+                'response': 'Taking photo now...',
+              }),
+          taskResponder: (systemPrompt, prompt) {
+            taskStep++;
+            if (taskStep == 1) {
+              return jsonEncode({
+                'action': 'take_photo',
+                'params': {'lens': 'back'},
+                'reasoning': 'Capture camera photo',
+              });
+            }
+            if (taskStep == 2) {
+              return jsonEncode({
+                'action': 'deliver_media',
+                'params': {
+                  'path': 'latest_capture',
+                  'caption': 'Live photo',
+                },
+                'reasoning': 'Send photo directly back to Telegram',
+              });
+            }
+            return jsonEncode({
+              'action': 'done',
+              'params': {'summary': 'Photo sent!'},
+              'reasoning': 'Done',
+            });
+          },
+        );
+
+        final calls = <_RecordedTelegramCall>[];
+        final telegram = TelegramService(
+          ActionHandler(),
+          ai,
+          clientFactory: () => _FakeTelegramHttpClient(calls),
+        )..configureForTest(botToken: 'PHOTO_TOKEN', lastActiveChatId: 'chat_99');
+        addTearDown(telegram.dispose);
+
+        await telegram.handleIncomingMessageForTest(
+          'chat_99',
+          'Take a photo and share with me',
+          messageId: 'in_photo_1',
+        );
+
+        // Uploaded exactly once live via onDeliverMedia (not duplicated by _dispatchActionResultMedia)
+        final photoCalls = calls.where((c) => c.endpoint == 'sendPhoto').toList();
+        expect(photoCalls.length, 1);
+        expect(photoCalls.single.fields['caption'], 'Live photo');
+      },
+    );
   });
 }

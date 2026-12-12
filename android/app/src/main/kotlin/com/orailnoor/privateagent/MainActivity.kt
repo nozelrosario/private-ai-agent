@@ -44,10 +44,18 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         currentActivity = this
+        isActivityResumed = true
         MacroForegroundService.cancelWakeupNotification(applicationContext)
         if (hasPendingTriggers(this, intent)) {
             handleLockscreenFlags(keepAwake = true)
+        } else if (!MacroForegroundService.isExecutingRoutine && !AgentAccessibilityService.hasKeepAwakeOwners()) {
+            applyKeepScreenOn(false)
         }
+    }
+
+    override fun onPause() {
+        isActivityResumed = false
+        super.onPause()
     }
 
     override fun provideFlutterEngine(context: Context): FlutterEngine? {
@@ -139,22 +147,23 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    @Suppress("DEPRECATION")
-    override fun onBackPressed() {
-        moveTaskToBack(true)
-    }
+    // Let FlutterActivity forward back button / gesture events to Flutter's Navigator & PopScope.
+    // Root screens (HomeScreen, OnboardingScreen) handle minimizing via moveTaskToBack.
 
     private fun handleIntent(intent: Intent?) {
         val routineId = intent?.getStringExtra("trigger_routine_id")
         if (!routineId.isNullOrEmpty()) {
+            intent?.removeExtra("trigger_routine_id")
             deliverOrQueueRoutine(routineId)
         }
 
         val tgText = intent?.getStringExtra("telegram_text")
         val tgChatId = intent?.getStringExtra("telegram_chat_id")
         val tgMsgId = intent?.getStringExtra("telegram_msg_id") ?: ""
+        val tgReplyToMsgId = intent?.getStringExtra("telegram_reply_to_msg_id") ?: ""
         if (!tgText.isNullOrEmpty() && !tgChatId.isNullOrEmpty()) {
-            deliverOrQueueTelegram(tgChatId, tgText, tgMsgId)
+            intent?.removeExtra("telegram_text")
+            deliverOrQueueTelegram(tgChatId, tgText, tgMsgId, tgReplyToMsgId)
         }
     }
 
@@ -201,7 +210,20 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == FILE_PICKER_REQUEST_CODE) {
+        if (requestCode == SAF_TREE_REQUEST_CODE) {
+            val safResult = pendingSafTreeResult
+            pendingSafTreeResult = null
+            if (resultCode == RESULT_OK && data?.data != null) {
+                try {
+                    val info = NativeFileStorageHelper.addSafTreeUri(applicationContext, data.data!!)
+                    safResult?.success(info)
+                } catch (e: Exception) {
+                    safResult?.error("SAF_ERROR", e.message, null)
+                }
+            } else {
+                safResult?.success(null)
+            }
+        } else if (requestCode == FILE_PICKER_REQUEST_CODE) {
             val pickerResult = pendingFilePickerResult
             pendingFilePickerResult = null
             if (resultCode == RESULT_OK && data?.data != null) {
@@ -246,7 +268,10 @@ class MainActivity : FlutterActivity() {
         var channelSink: MethodChannel? = null
         var currentActivity: MainActivity? = null
         var pendingFilePickerResult: MethodChannel.Result? = null
+        var pendingSafTreeResult: MethodChannel.Result? = null
         var pendingPermissionResult: MethodChannel.Result? = null
+        @Volatile
+        var isActivityResumed: Boolean = false
         @Volatile
         var isDartReady: Boolean = false
         @Volatile
@@ -267,6 +292,7 @@ class MainActivity : FlutterActivity() {
         private const val KEY_TRIGGER_EVENT_QUEUE = "pending_trigger_events"
         const val FILE_PICKER_REQUEST_CODE = 4123
         const val PERMISSION_REQUEST_CODE = 4124
+        const val SAF_TREE_REQUEST_CODE = 4125
 
         fun hasPendingTriggers(context: android.content.Context, intent: Intent?): Boolean {
             loadPersistedQueues(context)
@@ -288,6 +314,8 @@ class MainActivity : FlutterActivity() {
                             put("chatId", m["chatId"] ?: "")
                             put("text", m["text"] ?: "")
                             put("messageId", m["messageId"] ?: "")
+                            val replyTo = m["replyToMessageId"] ?: ""
+                            if (replyTo.isNotEmpty()) put("replyToMessageId", replyTo)
                         }
                         arr.put(obj)
                     }
@@ -389,10 +417,18 @@ class MainActivity : FlutterActivity() {
                             val cId = obj.optString("chatId", "")
                             val txt = obj.optString("text", "")
                             val mId = obj.optString("messageId", "")
+                            val replyTo = obj.optString("replyToMessageId", "")
                             if (cId.isNotEmpty() && txt.isNotEmpty()) {
                                 val exists = pendingTelegramMessages.any { it["messageId"] == mId && mId.isNotEmpty() }
                                 if (!exists && (mId.isEmpty() || !seenTelegramMsgIds.contains(mId))) {
-                                    pendingTelegramMessages.add(mapOf("chatId" to cId, "text" to txt, "messageId" to mId))
+                                    pendingTelegramMessages.add(
+                                        buildMap {
+                                            put("chatId", cId)
+                                            put("text", txt)
+                                            put("messageId", mId)
+                                            if (replyTo.isNotEmpty()) put("replyToMessageId", replyTo)
+                                        }
+                                    )
                                 }
                             }
                         }
@@ -544,9 +580,22 @@ class MainActivity : FlutterActivity() {
             persistTriggerEventQueue(context)
         }
 
-        fun dispatchTelegramMessage(context: android.content.Context, chatId: String, text: String, messageId: String) {
+        fun dispatchTelegramMessage(
+            context: android.content.Context,
+            chatId: String,
+            text: String,
+            messageId: String,
+            replyToMessageId: String? = null
+        ) {
             val appCtx = context.applicationContext
-            val msgMap = mapOf("chatId" to chatId, "text" to text, "messageId" to messageId)
+            val msgMap = buildMap<String, String> {
+                put("chatId", chatId)
+                put("text", text)
+                put("messageId", messageId)
+                if (!replyToMessageId.isNullOrEmpty()) {
+                    put("replyToMessageId", replyToMessageId)
+                }
+            }
             val alreadySeen = if (messageId.isNotEmpty()) !seenTelegramMsgIds.add(messageId) else false
             if (alreadySeen) {
                 android.util.Log.d("MainActivity", "Skipping duplicate Telegram messageId=$messageId")
@@ -771,11 +820,23 @@ class MainActivity : FlutterActivity() {
             dispatchRoutineTrigger(appCtx, routineId)
         }
 
-        private fun deliverOrQueueTelegram(chatId: String, text: String, messageId: String) {
+        private fun deliverOrQueueTelegram(
+            chatId: String,
+            text: String,
+            messageId: String,
+            replyToMessageId: String? = null
+        ) {
             if (messageId.isNotEmpty() && !seenTelegramMsgIds.add(messageId)) {
                 return
             }
-            val msgMap = mapOf("chatId" to chatId, "text" to text, "messageId" to messageId)
+            val msgMap = buildMap<String, String> {
+                put("chatId", chatId)
+                put("text", text)
+                put("messageId", messageId)
+                if (!replyToMessageId.isNullOrEmpty()) {
+                    put("replyToMessageId", replyToMessageId)
+                }
+            }
             val appCtx = currentActivity?.applicationContext
             if (appCtx != null) {
                 synchronized(pendingTelegramMessages) {
@@ -1021,12 +1082,12 @@ class MainActivity : FlutterActivity() {
 
                         "stopRoutineForegroundService" -> {
                             val returnToListener = call.argument<Boolean>("returnToListener") ?: true
+                            MacroForegroundService.endExecutionModeSync(appCtx)
                             if (returnToListener) {
                                 MacroForegroundService.startListener(context)
                             } else {
                                 MacroForegroundService.stop(context)
                             }
-                            MacroWakeReceiver.releaseWakeLock()
                             result.success(true)
                         }
 
@@ -1229,6 +1290,17 @@ class MainActivity : FlutterActivity() {
                             result.success(true)
                         }
 
+                        "bringAppToForeground" -> {
+                            val bringIntent = Intent(appCtx, MainActivity::class.java).apply {
+                                addFlags(
+                                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                )
+                            }
+                            result.success(AgentEngineManager.launchActivityFromBackground(appCtx, bringIntent))
+                        }
+
                         "setKeepScreenOn" -> {
                             val enabled = call.argument<Boolean>("enabled") ?: false
                             currentActivity?.applyKeepScreenOn(enabled)
@@ -1363,6 +1435,35 @@ class MainActivity : FlutterActivity() {
                             result.success(true)
                         }
 
+                        "getAppVersionInfo" -> {
+                            try {
+                                val pkgInfo = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                                    context.packageManager.getPackageInfo(
+                                        context.packageName,
+                                        PackageManager.PackageInfoFlags.of(0)
+                                    )
+                                } else {
+                                    @Suppress("DEPRECATION")
+                                    context.packageManager.getPackageInfo(context.packageName, 0)
+                                }
+                                val versionCode = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                                    pkgInfo.longVersionCode
+                                } else {
+                                    @Suppress("DEPRECATION")
+                                    pkgInfo.versionCode.toLong()
+                                }
+                                result.success(
+                                    mapOf(
+                                        "versionName" to (pkgInfo.versionName ?: ""),
+                                        "versionCode" to versionCode.toString(),
+                                        "packageName" to context.packageName
+                                    )
+                                )
+                            } catch (e: Exception) {
+                                result.error("APP_VERSION_ERROR", e.message, null)
+                            }
+                        }
+
                         "updateStopOverlay" -> {
                             val visible = call.argument<Boolean>("visible") ?: false
                             val label = call.argument<String>("label")
@@ -1394,7 +1495,7 @@ class MainActivity : FlutterActivity() {
 
                         "isUserInteracting" -> {
                             val windowMs = (call.argument<Number>("windowMs")?.toLong()) ?: 30000L
-                            result.success(AgentAccessibilityService.isUserActivelyInteracting(windowMs))
+                            result.success(AgentAccessibilityService.isUserActivelyInteracting(appCtx, windowMs))
                         }
 
                         "wakeScreen" -> {
@@ -1642,6 +1743,257 @@ class MainActivity : FlutterActivity() {
                         else -> result.notImplemented()
                     }
                 }
+
+            registerDeviceToolsChannel(flutterEngine, appCtx)
+        }
+
+        private fun ensureForegroundForHardwareIfNeeded(appCtx: Context): Boolean {
+            if (isActivityResumed && currentActivity != null) return false
+            val bringIntent = Intent(appCtx, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+            }
+            MacroForegroundService.wakeScreenTemporarily(appCtx, 8000L)
+            val launched = AgentEngineManager.launchActivityFromBackground(appCtx, bringIntent)
+            if (!launched) {
+                MacroForegroundService.triggerFullScreenWakeup(appCtx, "PrivateAgent hardware capture")
+            }
+            val deadline = System.currentTimeMillis() + 2500L
+            while (System.currentTimeMillis() < deadline) {
+                if (isActivityResumed) return true
+                try {
+                    Thread.sleep(80L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+            return isActivityResumed
+        }
+
+        private fun registerDeviceToolsChannel(flutterEngine: FlutterEngine, appCtx: Context) {
+            val toolsChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.privateagent/device_tools")
+            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+            fun runAsync(block: () -> Any?, result: MethodChannel.Result) {
+                Thread({
+                    try {
+                        val value = block()
+                        mainHandler.post { result.success(value) }
+                    } catch (e: Exception) {
+                        mainHandler.post { result.error("TOOL_ERROR", e.message, null) }
+                    }
+                }, "DeviceToolsWorker").start()
+            }
+
+            toolsChannel.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "listFiles" -> {
+                        val root = call.argument<String>("root") ?: "all"
+                        val path = call.argument<String>("path") ?: ""
+                        val query = call.argument<String>("query") ?: ""
+                        val limit = (call.argument<Number>("limit")?.toInt() ?: 25).coerceIn(1, 60)
+                        runAsync({ NativeFileStorageHelper.listFiles(appCtx, root, path, query, limit) }, result)
+                    }
+                    "fileExists" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        runAsync({ NativeFileStorageHelper.fileExists(appCtx, path) }, result)
+                    }
+                    "readFile" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        val maxChars = call.argument<Number>("maxChars")?.toInt() ?: 12000
+                        val offset = call.argument<Number>("offset")?.toInt() ?: 0
+                        runAsync({ NativeFileStorageHelper.readFileText(appCtx, path, maxChars, offset) }, result)
+                    }
+                    "writeFile" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        val content = call.argument<String>("content") ?: ""
+                        val mode = call.argument<String>("mode") ?: "overwrite"
+                        val mimeType = call.argument<String>("mimeType")
+                        runAsync({ NativeFileStorageHelper.writeFileText(appCtx, path, content, mode, mimeType) }, result)
+                    }
+                    "deleteFile" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        runAsync({ NativeFileStorageHelper.deleteFile(appCtx, path) }, result)
+                    }
+                    "queryDeviceMedia" -> {
+                        val mediaType = call.argument<String>("mediaType") ?: "any"
+                        val query = call.argument<String>("query")
+                        val limit = (call.argument<Number>("limit")?.toInt() ?: 8).coerceIn(1, 30)
+                        runAsync({ NativeFileStorageHelper.queryDeviceMedia(appCtx, mediaType, query, limit) }, result)
+                    }
+                    "copyMediaToCache" -> {
+                        val uriOrPath = call.argument<String>("uriOrPath") ?: ""
+                        val fileName = call.argument<String>("fileName")
+                        runAsync({ NativeFileStorageHelper.copyMediaToCache(appCtx, uriOrPath, fileName) }, result)
+                    }
+                    "openFileWithSystem" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        result.success(NativeFileStorageHelper.openFileWithSystem(appCtx, path))
+                    }
+                    "addSafFolder" -> {
+                        val activity = currentActivity
+                        if (activity == null) {
+                            result.error("NO_ACTIVITY", "Open the PrivateAgent app to select a folder.", null)
+                        } else {
+                            pendingSafTreeResult?.success(null)
+                            pendingSafTreeResult = result
+                            try {
+                                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                                    addFlags(
+                                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                                            Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                                    )
+                                }
+                                activity.startActivityForResult(intent, SAF_TREE_REQUEST_CODE)
+                            } catch (e: Exception) {
+                                pendingSafTreeResult = null
+                                result.error("SAF_PICK_ERROR", e.message, null)
+                            }
+                        }
+                    }
+                    "getSafFolders" -> {
+                        runAsync({ NativeFileStorageHelper.getSafFolders(appCtx) }, result)
+                    }
+                    "removeSafFolder" -> {
+                        val idOrAlias = call.argument<String>("idOrAlias") ?: ""
+                        result.success(NativeFileStorageHelper.removeSafTreeFolder(appCtx, idOrAlias))
+                    }
+                    "takePhoto" -> {
+                        val lens = call.argument<String>("lens") ?: "back"
+                        val flash = call.argument<String>("flash") ?: "auto"
+                        val quality = call.argument<Number>("quality")?.toInt() ?: 90
+                        val allowBgFallback = call.argument<Boolean>("allowBackgroundFallback") ?: true
+                        runAsync({
+                            var res = NativeCameraHelper.takePhoto(appCtx, lens, flash, quality).toMutableMap()
+                            if (res["success"] != true &&
+                                res["errorCode"] == "BACKGROUND_RESTRICTED" &&
+                                allowBgFallback
+                            ) {
+                                val brought = ensureForegroundForHardwareIfNeeded(appCtx)
+                                if (brought) {
+                                    res = NativeCameraHelper.takePhoto(appCtx, lens, flash, quality).toMutableMap()
+                                    res["broughtToForeground"] = true
+                                }
+                            }
+                            res
+                        }, result)
+                    }
+                    "recordAudio" -> {
+                        val duration = call.argument<Number>("durationSeconds")?.toInt() ?: 10
+                        val allowBgFallback = call.argument<Boolean>("allowBackgroundFallback") ?: true
+                        runAsync({
+                            var res = NativeHardwareHelper.recordAudio(appCtx, duration).toMutableMap()
+                            if (res["success"] != true &&
+                                res["errorCode"] == "BACKGROUND_RESTRICTED" &&
+                                allowBgFallback
+                            ) {
+                                val brought = ensureForegroundForHardwareIfNeeded(appCtx)
+                                if (brought) {
+                                    res = NativeHardwareHelper.recordAudio(appCtx, duration).toMutableMap()
+                                    res["broughtToForeground"] = true
+                                }
+                            }
+                            res
+                        }, result)
+                    }
+                    "stopAudioRecording" -> {
+                        result.success(NativeHardwareHelper.stopAudioRecording())
+                    }
+                    "toggleFlashlight" -> {
+                        val state = call.argument<String>("state") ?: "toggle"
+                        result.success(NativeHardwareHelper.toggleFlashlight(appCtx, state))
+                    }
+                    "getDeviceStatus" -> {
+                        runAsync({ NativeHardwareHelper.getDeviceStatus(appCtx) }, result)
+                    }
+                    "getLocation" -> {
+                        val accuracy = call.argument<String>("accuracy") ?: "high"
+                        val includeAddress = call.argument<Boolean>("includeAddress") ?: true
+                        runAsync({ NativeHardwareHelper.getLocation(appCtx, accuracy, includeAddress) }, result)
+                    }
+                    "clipboardRead" -> {
+                        runAsync({ NativeHardwareHelper.clipboardRead(appCtx) }, result)
+                    }
+                    "clipboardWrite" -> {
+                        val text = call.argument<String>("text") ?: ""
+                        runAsync({ NativeHardwareHelper.clipboardWrite(appCtx, text) }, result)
+                    }
+                    "setRingerMode" -> {
+                        val mode = call.argument<String>("mode") ?: "normal"
+                        result.success(NativeHardwareHelper.setRingerMode(appCtx, mode))
+                    }
+                    "setDnd" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: true
+                        result.success(NativeHardwareHelper.setDnd(appCtx, enabled))
+                    }
+                    "isNotificationPolicyAccessGranted" -> {
+                        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+                        result.success(nm?.isNotificationPolicyAccessGranted ?: false)
+                    }
+                    "openNotificationPolicySettings" -> {
+                        try {
+                            val intent = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            AgentEngineManager.launchActivitySafely(appCtx, intent)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    "openWifiPanel" -> {
+                        try {
+                            val intent = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                                Intent(Settings.Panel.ACTION_WIFI)
+                            } else {
+                                Intent(Settings.ACTION_WIFI_SETTINGS)
+                            }
+                            AgentEngineManager.launchActivitySafely(appCtx, intent)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    "openBluetoothSettings" -> {
+                        try {
+                            AgentEngineManager.launchActivitySafely(appCtx, Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    "readNotifications" -> {
+                        val packageFilter = call.argument<String>("packageName")
+                        val activeOnly = call.argument<Boolean>("activeOnly") ?: true
+                        val limit = call.argument<Number>("limit")?.toInt() ?: 15
+                        runAsync({
+                            AgentNotificationListenerService.getRecentAndActiveNotifications(
+                                appCtx,
+                                packageFilter = packageFilter,
+                                activeOnly = activeOnly,
+                                limit = limit
+                            )
+                        }, result)
+                    }
+                    "readSms" -> {
+                        val query = call.argument<String>("query")
+                        val limit = call.argument<Number>("limit")?.toInt() ?: 10
+                        runAsync({ NativeCommsQueryHelper.readSms(appCtx, query, limit) }, result)
+                    }
+                    "readCallLog" -> {
+                        val query = call.argument<String>("query")
+                        val type = call.argument<String>("type") ?: "all"
+                        val limit = call.argument<Number>("limit")?.toInt() ?: 10
+                        runAsync({ NativeCommsQueryHelper.readCallLog(appCtx, query, type, limit) }, result)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
         }
     }
 }

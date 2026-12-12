@@ -7,6 +7,81 @@ enum RoutineExecutionMode {
   supervised,
 }
 
+enum RoutineTelegramNotifyLevel {
+  off,
+  hitlOnly,
+  basic,
+  important,
+  detailed;
+
+  bool get allowsHitl => this != RoutineTelegramNotifyLevel.off;
+
+  bool get sendsStatusSummary =>
+      this == RoutineTelegramNotifyLevel.basic ||
+      this == RoutineTelegramNotifyLevel.important ||
+      this == RoutineTelegramNotifyLevel.detailed;
+
+  String get label {
+    switch (this) {
+      case RoutineTelegramNotifyLevel.off:
+        return 'Off';
+      case RoutineTelegramNotifyLevel.hitlOnly:
+        return 'HITL Only';
+      case RoutineTelegramNotifyLevel.basic:
+        return 'Basic';
+      case RoutineTelegramNotifyLevel.important:
+        return 'Important Actions';
+      case RoutineTelegramNotifyLevel.detailed:
+        return 'Detailed Steps';
+    }
+  }
+
+  String get shortLabel {
+    switch (this) {
+      case RoutineTelegramNotifyLevel.off:
+        return 'Off';
+      case RoutineTelegramNotifyLevel.hitlOnly:
+        return 'HITL Only';
+      case RoutineTelegramNotifyLevel.basic:
+        return 'Basic';
+      case RoutineTelegramNotifyLevel.important:
+        return 'Important';
+      case RoutineTelegramNotifyLevel.detailed:
+        return 'Detailed';
+    }
+  }
+
+  String get description {
+    switch (this) {
+      case RoutineTelegramNotifyLevel.off:
+        return 'No Telegram execution updates or HITL prompts for this routine';
+      case RoutineTelegramNotifyLevel.hitlOnly:
+        return 'Silent on status updates; only sends agent ask_human, notify_user & confirmations';
+      case RoutineTelegramNotifyLevel.basic:
+        return 'Start, completed, failed, stopped, paused, and postponed summary';
+      case RoutineTelegramNotifyLevel.important:
+        return 'Basic updates plus skill match, key actions, recovery, and failures';
+      case RoutineTelegramNotifyLevel.detailed:
+        return 'Every AI step, decision reasoning, latency, evaluator check, and action';
+    }
+  }
+
+  static RoutineTelegramNotifyLevel fromName(dynamic raw) {
+    final normalized = raw
+            ?.toString()
+            .trim()
+            .toLowerCase()
+            .replaceAll('_', '')
+            .replaceAll('-', '')
+            .replaceAll(' ', '') ??
+        '';
+    for (final value in RoutineTelegramNotifyLevel.values) {
+      if (value.name.toLowerCase() == normalized) return value;
+    }
+    return RoutineTelegramNotifyLevel.basic;
+  }
+}
+
 enum ScheduleType {
   interval,
   dailyTime,
@@ -135,6 +210,13 @@ class RoutineSchedule {
 }
 
 class RoutineGuardrails {
+  static const int minStepsPerRun = 1;
+  static const int maxStepsPerRunLimit = 100;
+  static const int minDurationMinutes = 1;
+  static const int maxDurationMinutesLimit = 60;
+  static const int minDurationSeconds = minDurationMinutes * 60;
+  static const int maxDurationSecondsLimit = maxDurationMinutesLimit * 60;
+
   final int maxStepsPerRun;
   final int maxDurationSeconds;
   final int pauseOnConsecutiveFailures;
@@ -153,9 +235,12 @@ class RoutineGuardrails {
 
   factory RoutineGuardrails.fromJson(Map<String, dynamic> json) =>
       RoutineGuardrails(
-        maxStepsPerRun: JsonHelpers.asInt(json['max_steps_per_run'], fallback: 10),
-        maxDurationSeconds:
-            JsonHelpers.asInt(json['max_duration_seconds'], fallback: 180),
+        maxStepsPerRun: JsonHelpers.asInt(json['max_steps_per_run'], fallback: 10)
+            .clamp(minStepsPerRun, maxStepsPerRunLimit),
+        maxDurationSeconds: JsonHelpers.asInt(
+          json['max_duration_seconds'],
+          fallback: 180,
+        ).clamp(minDurationSeconds, maxDurationSecondsLimit),
         pauseOnConsecutiveFailures: JsonHelpers.asInt(
           json['pause_on_consecutive_failures'],
           fallback: 3,
@@ -189,6 +274,7 @@ class AutonomousRoutine {
   final RoutineActiveUserPolicy activeUserPolicy;
   final RoutineSchedule? _legacySchedule;
   final RoutineGuardrails guardrails;
+  final RoutineTelegramNotifyLevel telegramNotifyLevel;
   final bool isEnabled;
   final DateTime? lastRunTime;
   final String? lastRunStatus; // 'success', 'failed', 'postponed', 'skipped', 'cancelled'
@@ -208,6 +294,7 @@ class AutonomousRoutine {
     this.activeUserPolicy = RoutineActiveUserPolicy.postpone5m,
     RoutineSchedule? schedule,
     this.guardrails = const RoutineGuardrails(),
+    this.telegramNotifyLevel = RoutineTelegramNotifyLevel.basic,
     this.isEnabled = true,
     this.lastRunTime,
     this.lastRunStatus,
@@ -262,6 +349,7 @@ class AutonomousRoutine {
         'triggers': effectiveTriggers.map((t) => t.toJson()).toList(),
         'active_user_policy': activeUserPolicy.name,
         'guardrails': guardrails.toJson(),
+        'telegram_notify_level': telegramNotifyLevel.name,
         'is_enabled': isEnabled,
         'last_run_time': lastRunTime?.toIso8601String(),
         'last_run_status': lastRunStatus,
@@ -310,6 +398,9 @@ class AutonomousRoutine {
               Map<String, dynamic>.from(json['guardrails'] as Map),
             )
           : const RoutineGuardrails(),
+      telegramNotifyLevel: RoutineTelegramNotifyLevel.fromName(
+        json['telegram_notify_level'],
+      ),
       isEnabled: JsonHelpers.asBool(json['is_enabled'], fallback: true),
       lastRunTime: json['last_run_time'] != null
           ? DateTime.tryParse(json['last_run_time'].toString())
@@ -336,11 +427,13 @@ class AutonomousRoutine {
     RoutineActiveUserPolicy? activeUserPolicy,
     RoutineSchedule? schedule,
     RoutineGuardrails? guardrails,
+    RoutineTelegramNotifyLevel? telegramNotifyLevel,
     bool? isEnabled,
     DateTime? lastRunTime,
     String? lastRunStatus,
     int? consecutiveFailures,
     String? lastFailureReason,
+    bool clearLastFailureReason = false,
   }) {
     final resolvedTriggers = triggers ??
         (schedule != null
@@ -364,11 +457,14 @@ class AutonomousRoutine {
       triggers: resolvedTriggers,
       activeUserPolicy: activeUserPolicy ?? this.activeUserPolicy,
       guardrails: guardrails ?? this.guardrails,
+      telegramNotifyLevel: telegramNotifyLevel ?? this.telegramNotifyLevel,
       isEnabled: isEnabled ?? this.isEnabled,
       lastRunTime: lastRunTime ?? this.lastRunTime,
       lastRunStatus: lastRunStatus ?? this.lastRunStatus,
       consecutiveFailures: consecutiveFailures ?? this.consecutiveFailures,
-      lastFailureReason: lastFailureReason ?? this.lastFailureReason,
+      lastFailureReason: clearLastFailureReason
+          ? null
+          : (lastFailureReason ?? this.lastFailureReason),
     );
   }
 

@@ -11,12 +11,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:private_agent/models/agent_persona.dart';
 import 'package:private_agent/models/autonomous_routine.dart';
 import 'package:private_agent/models/custom_skill.dart';
+import 'package:private_agent/models/hitl_request.dart';
 import 'package:private_agent/screens/task_history_screen.dart';
 import 'package:private_agent/services/action_handler.dart';
 import 'package:private_agent/services/agent_runtime_service.dart';
 import 'package:private_agent/services/ai_service.dart';
 import 'package:private_agent/services/app_launcher_service.dart';
 import 'package:private_agent/services/custom_skill_service.dart';
+import 'package:private_agent/services/hitl_settings_service.dart';
 import 'package:private_agent/services/persona_memory_service.dart';
 import 'package:private_agent/services/persona_service.dart';
 import 'package:private_agent/services/routine_scheduler_service.dart';
@@ -1374,6 +1376,584 @@ void main() {
       expect(drained.length, 1);
       expect(drained.first.content, '📩 [Telegram] open whatsapp');
       expect(runtime.takePendingUiMessages(), isEmpty);
+    });
+  });
+
+  group('HITL Suspend, Yield & WaitingTasks Queue Controls', () {
+    test('awaitWhileYieldingScreen lets queued task run immediately while first task awaits reply, and /stop preserves waiting tasks unless /stop all', () async {
+      final httpCalls = <_RecordedHttpCall>[];
+      final telegram = TelegramService(
+        ActionHandler(),
+        _StubAiService(),
+        clientFactory: () => _StubTelegramHttpClient(httpCalls),
+      )..configureForTest(botToken: 'TEST_TOKEN', lastActiveChatId: 'chat_wait');
+      addTearDown(telegram.dispose);
+
+      TaskQueueService().configureForTest(
+        startupDelayGenerator: () => Duration.zero,
+      );
+      HitlSettingsService().configureForTest();
+
+      final taskAYielded = Completer<void>();
+      final replyGate = Completer<HumanInputResponse>();
+      final taskBGate = Completer<void>();
+      final taskBStarted = Completer<void>();
+      var taskBCancelled = false;
+      var taskCCompletedBeforeReply = false;
+
+      final futureA = TaskQueueService().enqueue(
+        title: 'Submit OTP Form',
+        source: QueuedTaskSource.telegram,
+        execute: () async {
+          final resp =
+              await TaskQueueService().awaitWhileYieldingScreen<HumanInputResponse>(
+            waitingReason: 'Waiting for Telegram reply',
+            checkpointId: 'cp_otp_1',
+            expiresAt: DateTime.now().add(const Duration(minutes: 10)),
+            hitlQuestion: 'Enter 6-digit OTP',
+            hitlOrigin: 'telegram',
+            onYielded: () async {
+              if (!taskAYielded.isCompleted) taskAYielded.complete();
+            },
+            waitFn: () => replyGate.future,
+            onCancelledFallback: () =>
+                HumanInputResponse.cancelled(channel: 'telegram'),
+          );
+          return resp.answered ? 'OTP=${resp.value}' : 'Cancelled';
+        },
+      );
+
+      await taskAYielded.future;
+
+      final futureB = TaskQueueService().enqueue(
+        title: 'Quick Status Task',
+        source: QueuedTaskSource.routineScheduled,
+        onCancel: () {
+          taskBCancelled = true;
+          if (!taskBGate.isCompleted) taskBGate.complete();
+        },
+        execute: () async {
+          if (!taskBStarted.isCompleted) taskBStarted.complete();
+          await taskBGate.future;
+          return 'B stopped';
+        },
+      );
+
+      await taskBStarted.future;
+      final midSnap = TaskQueueService().snapshotNotifier.value;
+      expect(midSnap.waitingTasks.length, 1);
+      expect(midSnap.waitingTasks.first.title, 'Submit OTP Form');
+      expect(midSnap.activeTask?.title, 'Quick Status Task');
+      expect(midSnap.hasAnyTasks, isTrue);
+
+      // `/queue` shows both running and waiting sections
+      await telegram.handleIncomingMessageForTest(
+        'chat_wait',
+        '/queue',
+        messageId: 'q_wait_1',
+      );
+      final qText = httpCalls.last.body?['text']?.toString() ?? '';
+      expect(
+        qText,
+        allOf(
+          contains('Quick Status Task'),
+          contains('Waiting for Human Input'),
+          contains('Submit OTP Form'),
+        ),
+      );
+
+      // Regular `/stop` stops Quick Status Task but keeps Submit OTP Form waiting
+      await telegram.handleIncomingMessageForTest(
+        'chat_wait',
+        '/stop',
+        messageId: 'q_stop_only_active',
+      );
+      await futureB;
+      expect(TaskQueueService().waitingTasks.length, 1);
+      expect(TaskQueueService().isBusy, isFalse);
+      expect(TaskQueueService().hasAnyTasks, isTrue);
+
+      // Enqueue Task C and complete it BEFORE Task A ever receives its reply
+      final futureC = TaskQueueService().enqueue(
+        title: 'Task C While Waiting',
+        source: QueuedTaskSource.homeChat,
+        execute: () async {
+          taskCCompletedBeforeReply = true;
+          return 'C done';
+        },
+      );
+      expect(await futureC, 'C done');
+      expect(taskBCancelled, isTrue);
+      expect(taskCCompletedBeforeReply, isTrue);
+
+      // Now answer Task A and verify it reacquires the slot and completes
+      replyGate.complete(
+        HumanInputResponse.answeredValue('654321', channel: 'telegram'),
+      );
+      expect(await futureA, 'OTP=654321');
+      expect(TaskQueueService().hasAnyTasks, isFalse);
+    });
+
+    testWidgets('Queue tab renders waiting tasks and supports cancelling waiting task', (
+      WidgetTester tester,
+    ) async {
+      TaskQueueService().configureForTest(
+        startupDelayGenerator: () => Duration.zero,
+      );
+      final gate = Completer<HumanInputResponse>();
+      var cancelHookCalled = false;
+
+      final taskFuture = TaskQueueService().enqueue(
+        title: 'Approve Wire Transfer',
+        source: QueuedTaskSource.homeChat,
+        execute: () async {
+          final resp =
+              await TaskQueueService().awaitWhileYieldingScreen<HumanInputResponse>(
+            waitingReason: 'Waiting for your reply',
+            checkpointId: 'cp_ui_1',
+            expiresAt: DateTime.now().add(const Duration(minutes: 10)),
+            hitlQuestion: 'Approve sending \$50 to Alice?',
+            hitlOrigin: 'in_app',
+            onCancelWaiting: () {
+              cancelHookCalled = true;
+              if (!gate.isCompleted) {
+                gate.complete(HumanInputResponse.cancelled(channel: 'in_app'));
+              }
+            },
+            waitFn: () => gate.future,
+            onCancelledFallback: () =>
+                HumanInputResponse.cancelled(channel: 'in_app'),
+          );
+          return resp.cancelled ? 'Cancelled wait' : 'Done';
+        },
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: TaskHistoryScreen(initialTabIndex: 1),
+        ),
+      );
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      expect(find.text('WAITING REPLY'), findsOneWidget);
+      expect(find.text('Approve Wire Transfer'), findsOneWidget);
+      expect(find.textContaining('Approve sending \$50 to Alice?'), findsOneWidget);
+      expect(find.text('Respond'), findsOneWidget);
+      expect(find.text('Cancel'), findsOneWidget);
+
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+
+      expect(cancelHookCalled, isTrue);
+      expect(await tester.runAsync(() => taskFuture), 'Cancelled wait');
+      await tester.pumpAndSettle();
+      expect(find.text('No active or queued tasks'), findsOneWidget);
+    });
+  });
+
+  group('TaskQueueService Routine Priority & Interactive Barriers (#30)', () {
+    test('orders waiting automated routines by priorityRank and keeps interactive FIFO barriers intact', () async {
+      final blockerStarted = Completer<void>();
+      final blockerRelease = Completer<void>();
+      final executionOrder = <String>[];
+      final queuedPositions = <(String, int)>[];
+
+      final blockerFuture = TaskQueueService().enqueue(
+        title: 'Active Holder',
+        source: QueuedTaskSource.homeChat,
+        execute: () async {
+          executionOrder.add('blocker');
+          blockerStarted.complete();
+          await blockerRelease.future;
+          return 'blocker done';
+        },
+      );
+      await blockerStarted.future;
+
+      // First automated segment before any queued interactive task
+      final fAuto4 = TaskQueueService().enqueue(
+        title: 'Auto #4',
+        source: QueuedTaskSource.externalTrigger,
+        routineId: 'r4',
+        priorityRank: 3,
+        onQueued: (pos) => queuedPositions.add(('auto4', pos)),
+        execute: () async {
+          executionOrder.add('auto4');
+          return 'auto4';
+        },
+      );
+      final fAuto2BeforeBarrier = TaskQueueService().enqueue(
+        title: 'Auto #2 Before Barrier',
+        source: QueuedTaskSource.routineScheduled,
+        routineId: 'r2',
+        priorityRank: 1,
+        onQueued: (pos) => queuedPositions.add(('auto2', pos)),
+        execute: () async {
+          executionOrder.add('auto2');
+          return 'auto2';
+        },
+      );
+
+      // Interactive barriers (Chat, Telegram, Manual Routine, Overlay)
+      final fChat = TaskQueueService().enqueue(
+        title: 'Chat Barrier',
+        source: QueuedTaskSource.homeChat,
+        onQueued: (pos) => queuedPositions.add(('chat', pos)),
+        execute: () async {
+          executionOrder.add('chat');
+          return 'chat';
+        },
+      );
+      final fTelegram = TaskQueueService().enqueue(
+        title: 'Telegram Barrier',
+        source: QueuedTaskSource.telegram,
+        execute: () async {
+          executionOrder.add('telegram');
+          return 'telegram';
+        },
+      );
+      final fManual = TaskQueueService().enqueue(
+        title: 'Manual Routine Barrier',
+        source: QueuedTaskSource.routineManual,
+        routineId: 'r4',
+        execute: () async {
+          executionOrder.add('manual');
+          return 'manual';
+        },
+      );
+
+      // Trailing automated segment behind interactive barriers
+      final fAuto5 = TaskQueueService().enqueue(
+        title: 'Auto #5',
+        source: QueuedTaskSource.externalTrigger,
+        routineId: 'r5',
+        priorityRank: 4,
+        execute: () async {
+          executionOrder.add('auto5');
+          return 'auto5';
+        },
+      );
+      final fAuto1First = TaskQueueService().enqueue(
+        title: 'Auto #1 (A)',
+        source: QueuedTaskSource.externalTrigger,
+        routineId: 'r1',
+        priorityRank: 0,
+        execute: () async {
+          executionOrder.add('auto1_a');
+          return 'auto1_a';
+        },
+      );
+      final fAuto1Second = TaskQueueService().enqueue(
+        title: 'Auto #1 (B allowStack)',
+        source: QueuedTaskSource.externalTrigger,
+        routineId: 'r1',
+        priorityRank: 0,
+        onQueued: (pos) => queuedPositions.add(('auto1_b', pos)),
+        execute: () async {
+          executionOrder.add('auto1_b');
+          return 'auto1_b';
+        },
+      );
+
+      expect(
+        TaskQueueService().queuedTasks.map((t) => t.title).toList(),
+        [
+          'Auto #2 Before Barrier',
+          'Auto #4',
+          'Chat Barrier',
+          'Telegram Barrier',
+          'Manual Routine Barrier',
+          'Auto #1 (A)',
+          'Auto #1 (B allowStack)',
+          'Auto #5',
+        ],
+      );
+      expect(queuedPositions, [
+        ('auto4', 2),
+        ('auto2', 2),
+        ('chat', 4),
+        ('auto1_b', 8),
+      ]);
+
+      blockerRelease.complete();
+      await Future.wait([
+        blockerFuture,
+        fAuto4,
+        fAuto2BeforeBarrier,
+        fChat,
+        fTelegram,
+        fManual,
+        fAuto5,
+        fAuto1First,
+        fAuto1Second,
+      ]);
+
+      expect(executionOrder, [
+        'blocker',
+        'auto2',
+        'auto4',
+        'chat',
+        'telegram',
+        'manual',
+        'auto1_a',
+        'auto1_b',
+        'auto5',
+      ]);
+    });
+
+    test('idle startup delay allows higher-priority automated burst arrival without breaking interactive barriers', () async {
+      TaskQueueService().configureForTest(
+        startupDelayGenerator: () => const Duration(milliseconds: 50),
+      );
+      final executionOrder = <String>[];
+
+      final fAuto3 = TaskQueueService().enqueue(
+        title: 'Auto #3 Arrives First',
+        source: QueuedTaskSource.routineScheduled,
+        routineId: 'r3',
+        priorityRank: 2,
+        execute: () async {
+          executionOrder.add('auto3');
+          return 'auto3';
+        },
+      );
+
+      await Future.delayed(const Duration(milliseconds: 5));
+      final fAuto1 = TaskQueueService().enqueue(
+        title: 'Auto #1 Arrives Mid-Jitter',
+        source: QueuedTaskSource.externalTrigger,
+        routineId: 'r1',
+        priorityRank: 0,
+        execute: () async {
+          executionOrder.add('auto1');
+          return 'auto1';
+        },
+      );
+
+      await Future.delayed(const Duration(milliseconds: 5));
+      final fChatAfter = TaskQueueService().enqueue(
+        title: 'Interactive Chat After Automated Burst',
+        source: QueuedTaskSource.homeChat,
+        execute: () async {
+          executionOrder.add('chat');
+          return 'chat';
+        },
+      );
+
+      await Future.wait([fAuto3, fAuto1, fChatAfter]);
+      expect(executionOrder, ['auto1', 'auto3', 'chat']);
+    });
+
+    test('HITL _resumeQueue maintains priority ahead of unstarted higher-rank automated queue entries', () async {
+      final hitlWaitGate = Completer<HumanInputResponse>();
+      final hitlYielded = Completer<void>();
+      final executionOrder = <String>[];
+
+      final fSuspended = TaskQueueService().enqueue(
+        title: 'Suspended Low Routine #4',
+        source: QueuedTaskSource.routineScheduled,
+        routineId: 'r4',
+        priorityRank: 3,
+        execute: () async {
+          executionOrder.add('r4_start');
+          final reply =
+              await TaskQueueService().awaitWhileYieldingScreen<HumanInputResponse>(
+            waitingReason: 'Waiting reply',
+            checkpointId: 'cp_prio_1',
+            waitFn: () => hitlWaitGate.future,
+            onCancelledFallback: () => HumanInputResponse.cancelled(),
+            onYielded: () async => hitlYielded.complete(),
+          );
+          executionOrder.add('r4_resumed:${reply.value}');
+          return 'r4 done';
+        },
+      );
+
+      await hitlYielded.future;
+
+      final blockerStarted = Completer<void>();
+      final blockerRelease = Completer<void>();
+      final fBlocker = TaskQueueService().enqueue(
+        title: 'Blocker Chat',
+        source: QueuedTaskSource.homeChat,
+        execute: () async {
+          executionOrder.add('blocker');
+          blockerStarted.complete();
+          await blockerRelease.future;
+          return 'blocker';
+        },
+      );
+      await blockerStarted.future;
+
+      final fAuto1 = TaskQueueService().enqueue(
+        title: 'High Routine #1',
+        source: QueuedTaskSource.externalTrigger,
+        routineId: 'r1',
+        priorityRank: 0,
+        execute: () async {
+          executionOrder.add('r1');
+          return 'r1';
+        },
+      );
+
+      hitlWaitGate.complete(HumanInputResponse.answeredValue('OK'));
+      await Future<void>.delayed(Duration.zero);
+      blockerRelease.complete();
+
+      await Future.wait([fSuspended, fBlocker, fAuto1]);
+      expect(
+        executionOrder,
+        ['r4_start', 'blocker', 'r4_resumed:OK', 'r1'],
+      );
+    });
+
+    test('RoutineService.reorderRoutines reprioritizes pending automated queue segments while respecting barriers', () async {
+      RoutineService().configureForTest(
+        initialRoutines: const [
+          AutonomousRoutine(
+            id: 'r1',
+            name: 'Routine One',
+            description: 'First',
+            personaId: 'general_assistant',
+            goalPrompt: 'One',
+            successCriteria: 'Done',
+          ),
+          AutonomousRoutine(
+            id: 'r2',
+            name: 'Routine Two',
+            description: 'Second',
+            personaId: 'general_assistant',
+            goalPrompt: 'Two',
+            successCriteria: 'Done',
+          ),
+          AutonomousRoutine(
+            id: 'r3',
+            name: 'Routine Three',
+            description: 'Third',
+            personaId: 'general_assistant',
+            goalPrompt: 'Three',
+            successCriteria: 'Done',
+          ),
+        ],
+        skipDiskIo: true,
+      );
+
+      final blockerStarted = Completer<void>();
+      final blockerRelease = Completer<void>();
+      final executionOrder = <String>[];
+
+      final fBlocker = TaskQueueService().enqueue(
+        title: 'Active Task',
+        source: QueuedTaskSource.homeChat,
+        execute: () async {
+          blockerStarted.complete();
+          await blockerRelease.future;
+          return 'active';
+        },
+      );
+      await blockerStarted.future;
+
+      final fR2Front = TaskQueueService().enqueue(
+        title: 'Routine Two (Before Chat)',
+        source: QueuedTaskSource.externalTrigger,
+        routineId: 'r2',
+        priorityRank: 1,
+        execute: () async {
+          executionOrder.add('r2_front');
+          return 'r2_front';
+        },
+      );
+      final fChatBarrier = TaskQueueService().enqueue(
+        title: 'Mid Chat Barrier',
+        source: QueuedTaskSource.homeChat,
+        execute: () async {
+          executionOrder.add('chat');
+          return 'chat';
+        },
+      );
+      final fR1Tail = TaskQueueService().enqueue(
+        title: 'Routine One (After Chat)',
+        source: QueuedTaskSource.externalTrigger,
+        routineId: 'r1',
+        priorityRank: 0,
+        execute: () async {
+          executionOrder.add('r1_tail');
+          return 'r1_tail';
+        },
+      );
+      final fR3Tail = TaskQueueService().enqueue(
+        title: 'Routine Three (After Chat)',
+        source: QueuedTaskSource.externalTrigger,
+        routineId: 'r3',
+        priorityRank: 2,
+        execute: () async {
+          executionOrder.add('r3_tail');
+          return 'r3_tail';
+        },
+      );
+
+      // Reorder globally so r3 > r2 > r1
+      await RoutineService().reorderRoutines(['r3', 'r2', 'r1']);
+
+      expect(
+        TaskQueueService().queuedTasks.map((e) => e.title).toList(),
+        [
+          'Routine Two (Before Chat)',
+          'Mid Chat Barrier',
+          'Routine Three (After Chat)',
+          'Routine One (After Chat)',
+        ],
+      );
+      expect(TaskQueueService().queuedTasks[2].priorityRank, 0);
+      expect(TaskQueueService().queuedTasks[3].priorityRank, 2);
+
+      blockerRelease.complete();
+      await Future.wait([fBlocker, fR2Front, fChatBarrier, fR1Tail, fR3Tail]);
+      expect(executionOrder, ['r2_front', 'chat', 'r3_tail', 'r1_tail']);
+    });
+
+    testWidgets('Queue tab displays Seq #N priority badge on queued automated routine cards', (
+      WidgetTester tester,
+    ) async {
+      TaskQueueService().configureForTest(
+        startupDelayGenerator: () => Duration.zero,
+      );
+      final blockerStarted = Completer<void>();
+      final blockerRelease = Completer<void>();
+
+      final fActive = TaskQueueService().enqueue(
+        title: 'Interactive Task',
+        source: QueuedTaskSource.homeChat,
+        execute: () async {
+          blockerStarted.complete();
+          await blockerRelease.future;
+          return 'done';
+        },
+      );
+      await blockerStarted.future;
+
+      final fAuto = TaskQueueService().enqueue(
+        title: 'Priority Routine Alpha',
+        source: QueuedTaskSource.externalTrigger,
+        routineId: 'r_alpha',
+        priorityRank: 2,
+        execute: () async => 'done',
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: TaskHistoryScreen(initialTabIndex: 1),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Priority Routine Alpha'), findsOneWidget);
+      expect(find.text('Seq #3'), findsOneWidget);
+
+      blockerRelease.complete();
+      await tester.runAsync(() => Future.wait([fActive, fAuto]));
+      await tester.pumpAndSettle();
     });
   });
 }

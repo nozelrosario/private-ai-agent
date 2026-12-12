@@ -891,6 +891,102 @@ void main() {
       expect(skippedState.consecutiveFailures, 0);
       expect(skippedState.isEnabled, isTrue);
     });
+
+    test('heals stale consecutiveFailures on disk load and keeps routine active after manual runs, cancellations, and LLM prose mentioning failed', () async {
+      // Simulate autonomous_routines.json already on disk with enabled routine + stale failure count >= threshold
+      final routinesFile = File('${tempDir.path}/autonomous_routines.json');
+      await routinesFile.writeAsString(jsonEncode([
+        const AutonomousRoutine(
+          id: 'r_persist',
+          name: 'WhatsApp Check',
+          description: 'Must stay enabled after completion and manual tests',
+          personaId: 'general_assistant',
+          goalPrompt: 'Check WhatsApp unread chats',
+          successCriteria: 'Done',
+          isEnabled: true,
+          consecutiveFailures: 3,
+          lastRunStatus: 'failed',
+          lastFailureReason: 'Previous run error',
+          triggers: [
+            RoutineTrigger(
+              id: 't_interval',
+              type: BuiltinTriggerTypes.timeInterval,
+              config: {'interval_minutes': 30},
+            ),
+          ],
+          guardrails: RoutineGuardrails(pauseOnConsecutiveFailures: 3),
+        ).toJson(),
+      ]));
+
+      RoutineService().configureForTest(
+        directoryProvider: () async => tempDir,
+        skipDiskIo: false,
+        isLoaded: false,
+      );
+      await RoutineService().init();
+
+      // 1. Stale counter on an active routine must be healed automatically
+      var current = RoutineService().getRoutineById('r_persist')!;
+      expect(current.isEnabled, isTrue);
+      expect(current.consecutiveFailures, 0);
+      expect(current.lastFailureReason, isNull);
+
+      int callNum = 0;
+      await RoutineSchedulerService().init(
+        onExecuteRoutineWithTrigger: (
+          routine, {
+          wasLockedInitially = false,
+          triggerType,
+          triggerPayload,
+        }) async {
+          callNum++;
+          if (callNum == 1) {
+            // Normal completion whose LLM summary contains words like "failed" and "cancelled"
+            return 'Checked WhatsApp; zero failed chats and 1 meeting cancelled notice found.';
+          }
+          if (callNum == 2) {
+            return 'Routine cancelled.';
+          }
+          return 'Failed: Accessibility test error';
+        },
+      );
+
+      // 2. Triggered completion mentioning "failed"/"cancelled" stays enabled and counts as success
+      await RoutineSchedulerService().triggerRoutine(
+        'r_persist',
+        isManual: false,
+        triggerType: BuiltinTriggerTypes.timeInterval,
+      );
+      current = RoutineService().getRoutineById('r_persist')!;
+      expect(current.isEnabled, isTrue);
+      expect(current.lastRunStatus, 'success');
+      expect(current.consecutiveFailures, 0);
+
+      // 3. Triggered run stopped/cancelled stays enabled and does not increment failures
+      await RoutineSchedulerService().triggerRoutine(
+        'r_persist',
+        isManual: false,
+        triggerType: BuiltinTriggerTypes.timeInterval,
+      );
+      current = RoutineService().getRoutineById('r_persist')!;
+      expect(current.isEnabled, isTrue);
+      expect(current.lastRunStatus, 'cancelled');
+      expect(current.consecutiveFailures, 0);
+
+      // 4. Manual executions that fail repeatedly never auto-disable the routine
+      for (int i = 0; i < 4; i++) {
+        await RoutineSchedulerService().triggerRoutine(
+          'r_persist',
+          isManual: true,
+        );
+      }
+      current = RoutineService().getRoutineById('r_persist')!;
+      expect(current.isEnabled, isTrue);
+      expect(current.lastRunStatus, 'failed');
+      expect(current.consecutiveFailures, 0);
+      // Native trigger index must still keep time/active triggers registered
+      expect(syncedIndexes.last['has_active_triggers'], isTrue);
+    });
   });
 
   group('TaskExecutor Trigger Context Injection & Ledger Audit', () {
@@ -941,6 +1037,7 @@ void main() {
       );
 
       expect(result, 'Done.');
+      expect(executor.lastRoutineOutcomeStatus, 'success');
       expect(stubAi.capturedPrompts.isNotEmpty, isTrue);
       final firstPrompt = stubAi.capturedPrompts.first;
       expect(firstPrompt, contains('Reply to Mom (+15550199) who wrote "Call me at 5pm".'));
@@ -1122,6 +1219,779 @@ void main() {
         scrollable: simScrollable,
       );
       expect(find.text('MATCHED'), findsOneWidget);
+    });
+
+    testWidgets('RoutineEditorScreen edits guardrails up to 100 steps and 60 minutes', (
+      WidgetTester tester,
+    ) async {
+      const existing = AutonomousRoutine(
+        id: 'ui_guardrail_ext',
+        name: 'Long Model Routine',
+        description: 'Handles slow responses cleanly',
+        personaId: 'general_assistant',
+        goalPrompt: 'Process inbox thoroughly',
+        successCriteria: 'All messages handled',
+        guardrails: RoutineGuardrails(
+          maxStepsPerRun: 80,
+          maxDurationSeconds: 2700,
+          pauseOnConsecutiveFailures: 3,
+        ),
+      );
+      RoutineService().configureForTest(
+        initialRoutines: const [existing],
+        directoryProvider: () async => tempDir,
+        skipDiskIo: true,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    Navigator.push(
+                      ctx,
+                      MaterialPageRoute(
+                        builder: (_) =>
+                            const RoutineEditorScreen(routineToEdit: existing),
+                      ),
+                    );
+                  },
+                  child: const Text('Open Editor'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open Editor'));
+      await tester.pumpAndSettle();
+
+      final formScrollable = find
+          .descendant(
+            of: find.byType(Form),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+
+      await tester.scrollUntilVisible(
+        find.text('Policy & Guardrails'),
+        150.0,
+        scrollable: formScrollable,
+      );
+      if (find.text('Run Timeout').evaluate().isEmpty) {
+        await tester.tap(find.text('Policy & Guardrails'));
+        await tester.pumpAndSettle();
+      }
+
+      await tester.scrollUntilVisible(
+        find.text('45m'),
+        120.0,
+        scrollable: formScrollable,
+      );
+      expect(find.text('80'), findsOneWidget);
+      expect(find.text('45m'), findsOneWidget);
+
+      // Set timeout to 60 minutes via direct input dialog
+      await tester.tap(find.text('45m'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(TextField),
+        ),
+        '60',
+      );
+      await tester.tap(find.text('Apply'));
+      await tester.pumpAndSettle();
+      expect(find.text('60m'), findsOneWidget);
+
+      // Set max steps to 100 via direct input dialog
+      await tester.tap(find.text('80'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(TextField),
+        ),
+        '100',
+      );
+      await tester.tap(find.text('Apply'));
+      await tester.pumpAndSettle();
+      expect(find.text('100'), findsOneWidget);
+
+      // Save and verify persisted guardrails (100 steps, 3600 seconds)
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+
+      final saved = RoutineService().getRoutineById('ui_guardrail_ext')!;
+      expect(saved.guardrails.maxStepsPerRun, 100);
+      expect(saved.guardrails.maxDurationSeconds, 3600);
+    });
+
+    testWidgets(
+      'RoutineEditorScreen selects Telegram notification level and persists choice',
+      (WidgetTester tester) async {
+        const existing = AutonomousRoutine(
+          id: 'ui_tg_notify_level',
+          name: 'Notify Level Routine',
+          description: 'Verifies Telegram notification granularity chips',
+          personaId: 'general_assistant',
+          goalPrompt: 'Check unread notifications',
+          successCriteria: 'Done',
+          telegramNotifyLevel: RoutineTelegramNotifyLevel.important,
+        );
+        RoutineService().configureForTest(
+          initialRoutines: const [existing],
+          directoryProvider: () async => tempDir,
+          skipDiskIo: true,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (ctx) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () {
+                      Navigator.push(
+                        ctx,
+                        MaterialPageRoute(
+                          builder: (_) =>
+                              const RoutineEditorScreen(routineToEdit: existing),
+                        ),
+                      );
+                    },
+                    child: const Text('Open Editor'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Open Editor'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Telegram Execution Updates'), findsOneWidget);
+        expect(find.text('Off'), findsOneWidget);
+        expect(find.text('HITL Only'), findsOneWidget);
+        expect(find.text('Basic'), findsOneWidget);
+        expect(find.text('Important'), findsOneWidget);
+        expect(find.text('Detailed'), findsOneWidget);
+        expect(
+          find.text(RoutineTelegramNotifyLevel.important.description),
+          findsOneWidget,
+        );
+
+        await tester.ensureVisible(find.text('HITL Only'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('HITL Only'));
+        await tester.pumpAndSettle();
+        expect(
+          find.text(RoutineTelegramNotifyLevel.hitlOnly.description),
+          findsOneWidget,
+        );
+
+        await tester.ensureVisible(find.text('Detailed'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Detailed'));
+        await tester.pumpAndSettle();
+        expect(
+          find.text(RoutineTelegramNotifyLevel.detailed.description),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.text('Save'));
+        await tester.pumpAndSettle();
+
+        final saved = RoutineService().getRoutineById('ui_tg_notify_level')!;
+        expect(saved.telegramNotifyLevel, RoutineTelegramNotifyLevel.detailed);
+      },
+    );
+
+    test('handleTriggerEvent and drainPendingRoutines execute multi-matched routines in global sequence order', () async {
+      final ranOrder = <String>[];
+      const notifTrigger = RoutineTrigger(
+        id: 't_wa',
+        type: BuiltinTriggerTypes.newNotification,
+        cooldownSeconds: 0,
+        queuePolicy: TriggerQueuePolicy.allowStack,
+        config: {'package_names': ['com.whatsapp']},
+      );
+
+      RoutineService().configureForTest(
+        initialRoutines: const [
+          AutonomousRoutine(
+            id: 'r_first',
+            name: 'First Priority',
+            description: 'Runs first',
+            personaId: 'general_assistant',
+            goalPrompt: 'Goal 1',
+            successCriteria: 'Done',
+            triggers: [notifTrigger],
+          ),
+          AutonomousRoutine(
+            id: 'r_second',
+            name: 'Second Priority',
+            description: 'Runs second',
+            personaId: 'general_assistant',
+            goalPrompt: 'Goal 2',
+            successCriteria: 'Done',
+            triggers: [notifTrigger],
+          ),
+          AutonomousRoutine(
+            id: 'r_third',
+            name: 'Third Priority',
+            description: 'Runs third',
+            personaId: 'general_assistant',
+            goalPrompt: 'Goal 3',
+            successCriteria: 'Done',
+            triggers: [notifTrigger],
+          ),
+        ],
+        directoryProvider: () async => tempDir,
+        skipDiskIo: true,
+      );
+
+      await RoutineSchedulerService().init(
+        onExecuteRoutineWithTrigger: (
+          routine, {
+          wasLockedInitially = false,
+          triggerType,
+          triggerPayload,
+        }) async {
+          ranOrder.add(routine.id);
+          return 'OK';
+        },
+      );
+
+      // Default order: r_first -> r_second -> r_third
+      final matched1 = await RoutineSchedulerService().handleTriggerEvent(
+        TriggerEvent(
+          eventId: 'evt_seq_1',
+          triggerType: BuiltinTriggerTypes.newNotification,
+          payload: {'package': 'com.whatsapp', 'text': 'Hello'},
+        ),
+      );
+      expect(matched1, ['r_first', 'r_second', 'r_third']);
+      await Future.delayed(const Duration(milliseconds: 50));
+      expect(ranOrder, ['r_first', 'r_second', 'r_third']);
+
+      // Reorder to r_third -> r_first -> r_second and verify trigger dispatch + native drain order
+      ranOrder.clear();
+      await RoutineService().reorderRoutines(['r_third', 'r_first', 'r_second']);
+
+      final matched2 = await RoutineSchedulerService().handleTriggerEvent(
+        TriggerEvent(
+          eventId: 'evt_seq_2',
+          triggerType: BuiltinTriggerTypes.newNotification,
+          payload: {'package': 'com.whatsapp', 'text': 'Hello again'},
+        ),
+      );
+      expect(matched2, ['r_third', 'r_first', 'r_second']);
+      await Future.delayed(const Duration(milliseconds: 50));
+      expect(ranOrder, ['r_third', 'r_first', 'r_second']);
+
+      // Out-of-order native buffered alarms also drain in global sequence order
+      ranOrder.clear();
+      pendingRoutineTriggersResponse.addAll([
+        {'routine_id': 'r_second', 'trigger_type': 'time_daily'},
+        {'routine_id': 'r_third', 'trigger_type': 'time_daily'},
+        {'routine_id': 'r_first', 'trigger_type': 'time_daily'},
+      ]);
+      await RoutineSchedulerService().drainPendingRoutines();
+      await Future.delayed(const Duration(milliseconds: 50));
+      expect(ranOrder, ['r_third', 'r_first', 'r_second']);
+    });
+
+    test('TransferBundle exports routines in global sequence order and respects placement rules on import', () async {
+      RoutineService().configureForTest(
+        initialRoutines: const [
+          AutonomousRoutine(
+            id: 'r_b',
+            name: 'Beta',
+            description: 'B',
+            personaId: 'general_assistant',
+            goalPrompt: 'B',
+            successCriteria: 'Done',
+          ),
+          AutonomousRoutine(
+            id: 'r_a',
+            name: 'Alpha',
+            description: 'A',
+            personaId: 'general_assistant',
+            goalPrompt: 'A',
+            successCriteria: 'Done',
+          ),
+        ],
+        directoryProvider: () async => tempDir,
+        skipDiskIo: true,
+      );
+
+      final transfer = TransferBundleService();
+      final selection = transfer.resolveExportDependencies(
+        directSkillIds: const {},
+        directPersonaIds: const {},
+        directRoutineIds: const {'r_a', 'r_b'},
+      );
+      final bundle = transfer.buildBundle(selection);
+      expect(bundle.routines.map((r) => r.id).toList(), ['r_b', 'r_a']);
+
+      // Simulate device B having [r_local_first, r_a(local second)] and importing bundle [r_b(new), r_a(overwrite)]
+      final incomingBundle = TransferBundle(
+        routines: const [
+          AutonomousRoutine(
+            id: 'r_b',
+            name: 'Beta Imported',
+            description: 'B',
+            personaId: 'general_assistant',
+            goalPrompt: 'B',
+            successCriteria: 'Done',
+          ),
+          AutonomousRoutine(
+            id: 'r_a',
+            name: 'Alpha Updated',
+            description: 'A2',
+            personaId: 'general_assistant',
+            goalPrompt: 'A2',
+            successCriteria: 'Done',
+          ),
+        ],
+      );
+      RoutineService().configureForTest(
+        initialRoutines: const [
+          AutonomousRoutine(
+            id: 'r_local_first',
+            name: 'Local First',
+            description: 'Keep #1',
+            personaId: 'general_assistant',
+            goalPrompt: 'First',
+            successCriteria: 'Done',
+          ),
+          AutonomousRoutine(
+            id: 'r_a',
+            name: 'Alpha Old',
+            description: 'Old',
+            personaId: 'general_assistant',
+            goalPrompt: 'Old',
+            successCriteria: 'Done',
+          ),
+        ],
+        directoryProvider: () async => tempDir,
+        skipDiskIo: true,
+      );
+
+      final plan = transfer.analyzeBundleJson(jsonEncode(incomingBundle.toJson()));
+      for (final r in plan.routineReviews) {
+        if (r.id == 'r_a') {
+          r.conflictAction = ImportConflictAction.overwrite;
+        }
+      }
+      await transfer.applyImportPlan(plan, syncRoutineSchedules: false);
+
+      expect(
+        RoutineService().getAllRoutines().map((r) => r.id).toList(),
+        ['r_local_first', 'r_a', 'r_b'],
+      );
+      expect(RoutineService().getRoutineById('r_a')?.name, 'Alpha Updated');
+    });
+  });
+
+  group('Criteria-Triggered Routine Closure & Screen Cleanup', () {
+    test('TaskQueueService.isBusyBeyondCurrentTask distinguishes own active slot from queued peers', () async {
+      bool? insideSingleTask;
+      bool? insideWithQueuedPeer;
+      final peerGate = Completer<void>();
+
+      await TaskQueueService().enqueue(
+        title: 'Solo Routine',
+        source: QueuedTaskSource.externalTrigger,
+        execute: () async {
+          insideSingleTask = TaskQueueService().isBusyBeyondCurrentTask;
+          expect(TaskQueueService().isBusy, isTrue);
+          return 'ok';
+        },
+      );
+      expect(insideSingleTask, isFalse);
+      expect(TaskQueueService().isBusy, isFalse);
+
+      final firstStarted = Completer<void>();
+      final firstGate = Completer<void>();
+      final f1 = TaskQueueService().enqueue(
+        title: 'First Routine',
+        source: QueuedTaskSource.externalTrigger,
+        execute: () async {
+          if (!firstStarted.isCompleted) firstStarted.complete();
+          await firstGate.future;
+          insideWithQueuedPeer = TaskQueueService().isBusyBeyondCurrentTask;
+          return 'done_1';
+        },
+      );
+      await firstStarted.future;
+      final f2 = TaskQueueService().enqueue(
+        title: 'Second Routine',
+        source: QueuedTaskSource.externalTrigger,
+        execute: () async {
+          await peerGate.future;
+          return 'done_2';
+        },
+      );
+
+      firstGate.complete();
+      await f1;
+      expect(insideWithQueuedPeer, isTrue);
+      peerGate.complete();
+      await f2;
+      expect(TaskQueueService().isBusyBeyondCurrentTask, isFalse);
+    });
+
+    test('criteria-triggered routine stops execution mode, hides floating Stop button, releases wake locks, and returns to Home screen when unlocked', () async {
+      final recordedCalls = <({String method, Map<String, dynamic> args})>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(accessibilityChannel, (MethodCall call) async {
+        final args = call.arguments is Map
+            ? Map<String, dynamic>.from(call.arguments as Map)
+            : <String, dynamic>{};
+        recordedCalls.add((method: call.method, args: args));
+        switch (call.method) {
+          case 'isServiceRunning':
+          case 'isScreenInteractive':
+          case 'setKeepScreenOn':
+          case 'setTaskKeepAwake':
+          case 'setShowWhenLocked':
+          case 'startRoutineForegroundService':
+          case 'stopRoutineForegroundService':
+          case 'releaseWakeLock':
+          case 'updateStopOverlay':
+          case 'pressHome':
+          case 'lockScreen':
+          case 'wakeScreen':
+          case 'dismissKeyguard':
+          case 'canScheduleExactAlarms':
+          case 'cancelRoutineAlarm':
+            return true;
+          case 'isKeyguardLocked':
+          case 'isUserInteracting':
+            return false;
+          case 'syncTriggerIndex':
+            return true;
+          default:
+            return null;
+        }
+      });
+
+      const routine = AutonomousRoutine(
+        id: 'closure_unlocked_routine',
+        name: 'SMS Alert Summary',
+        description: 'Triggered when SMS arrives',
+        personaId: 'general_assistant',
+        goalPrompt: 'Summarize SMS from {{trigger.sender}}',
+        successCriteria: 'Done',
+        isEnabled: true,
+        triggers: [
+          RoutineTrigger(
+            id: 'trig_sms',
+            type: BuiltinTriggerTypes.newSms,
+            isEnabled: true,
+          ),
+        ],
+      );
+      RoutineService().configureForTest(
+        initialRoutines: const [routine],
+        directoryProvider: () async => tempDir,
+        skipDiskIo: true,
+      );
+
+      await RoutineSchedulerService().init(
+        onExecuteRoutineWithTrigger: (
+          r, {
+          wasLockedInitially = false,
+          triggerType,
+          triggerPayload,
+        }) async {
+          RoutineSchedulerService().setCurrentRunOutcome('success');
+          return 'Handled SMS trigger cleanly.';
+        },
+        onGetLastRoutineOutcome: () => 'success',
+      );
+
+      final triggeredIds = await RoutineSchedulerService().handleTriggerEvent(
+        TriggerEvent(
+          triggerType: BuiltinTriggerTypes.newSms,
+          payload: {'sender': 'Bank', 'body': 'Balance update'},
+        ),
+      );
+      expect(triggeredIds, ['closure_unlocked_routine']);
+
+      for (int i = 0; i < 60 && TaskQueueService().isBusy; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(TaskQueueService().isBusy, isFalse);
+
+      expect(
+        recordedCalls.any(
+          (c) =>
+              c.method == 'setTaskKeepAwake' &&
+              c.args['enabled'] == false &&
+              c.args['owner'] == 'routine_scheduler',
+        ),
+        isTrue,
+      );
+      expect(
+        recordedCalls.any(
+          (c) =>
+              c.method == 'setTaskKeepAwake' &&
+              c.args['enabled'] == false &&
+              c.args['owner'] == 'routine_executor',
+        ),
+        isTrue,
+      );
+      expect(
+        recordedCalls.any(
+          (c) => c.method == 'setKeepScreenOn' && c.args['enabled'] == false,
+        ),
+        isTrue,
+      );
+      expect(
+        recordedCalls.any(
+          (c) =>
+              c.method == 'stopRoutineForegroundService' &&
+              c.args['returnToListener'] == true,
+        ),
+        isTrue,
+      );
+      expect(recordedCalls.any((c) => c.method == 'releaseWakeLock'), isTrue);
+      expect(
+        recordedCalls.any(
+          (c) =>
+              c.method == 'updateStopOverlay' &&
+              c.args['visible'] == false &&
+              c.args['queuedCount'] == 0,
+        ),
+        isTrue,
+      );
+      expect(recordedCalls.any((c) => c.method == 'pressHome'), isTrue);
+      // Display must remain free to time out normally without forced lock when initially unlocked
+      expect(recordedCalls.any((c) => c.method == 'lockScreen'), isFalse);
+    });
+
+    test('criteria-triggered routine returns Home then re-locks when screen was initially locked, and defers teardown across queued routines', () async {
+      final recordedCalls = <({String method, Map<String, dynamic> args})>[];
+      var keyguardChecks = 0;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(accessibilityChannel, (MethodCall call) async {
+        final args = call.arguments is Map
+            ? Map<String, dynamic>.from(call.arguments as Map)
+            : <String, dynamic>{};
+        recordedCalls.add((method: call.method, args: args));
+        switch (call.method) {
+          case 'isKeyguardLocked':
+            keyguardChecks++;
+            return keyguardChecks == 1; // Locked initially, unlocked by completion
+          case 'isUserInteracting':
+            return false;
+          case 'isServiceRunning':
+          case 'isScreenInteractive':
+          case 'setKeepScreenOn':
+          case 'setTaskKeepAwake':
+          case 'setShowWhenLocked':
+          case 'startRoutineForegroundService':
+          case 'stopRoutineForegroundService':
+          case 'releaseWakeLock':
+          case 'updateStopOverlay':
+          case 'pressHome':
+          case 'lockScreen':
+          case 'wakeScreen':
+          case 'dismissKeyguard':
+          case 'canScheduleExactAlarms':
+          case 'cancelRoutineAlarm':
+          case 'syncTriggerIndex':
+            return true;
+          default:
+            return null;
+        }
+      });
+
+      const r1 = AutonomousRoutine(
+        id: 'closure_r1',
+        name: 'First Triggered',
+        description: '',
+        personaId: 'general_assistant',
+        goalPrompt: 'Step 1',
+        successCriteria: 'Done',
+        isEnabled: true,
+        triggers: [
+          RoutineTrigger(
+            id: 't1',
+            type: BuiltinTriggerTypes.newNotification,
+            isEnabled: true,
+          ),
+        ],
+      );
+      const r2 = AutonomousRoutine(
+        id: 'closure_r2',
+        name: 'Second Triggered',
+        description: '',
+        personaId: 'general_assistant',
+        goalPrompt: 'Step 2',
+        successCriteria: 'Done',
+        isEnabled: true,
+        triggers: [
+          RoutineTrigger(
+            id: 't2',
+            type: BuiltinTriggerTypes.newNotification,
+            isEnabled: true,
+          ),
+        ],
+      );
+      RoutineService().configureForTest(
+        initialRoutines: const [r1, r2],
+        directoryProvider: () async => tempDir,
+        skipDiskIo: true,
+      );
+
+      final executedOrder = <String>[];
+      await RoutineSchedulerService().init(
+        onExecuteRoutineWithTrigger: (
+          r, {
+          wasLockedInitially = false,
+          triggerType,
+          triggerPayload,
+        }) async {
+          executedOrder.add(r.id);
+          recordedCalls.add((
+            method: 'marker_${r.id}',
+            args: {'wasLocked': wasLockedInitially},
+          ));
+          RoutineSchedulerService().setCurrentRunOutcome('success');
+          return 'ok';
+        },
+        onGetLastRoutineOutcome: () => 'success',
+      );
+
+      await RoutineSchedulerService().handleTriggerEvent(
+        TriggerEvent(
+          triggerType: BuiltinTriggerTypes.newNotification,
+          payload: {'package': 'com.whatsapp', 'title': 'Hi', 'text': 'Ping'},
+        ),
+      );
+
+      for (int i = 0; i < 150 && TaskQueueService().isBusy; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(TaskQueueService().isBusy, isFalse);
+      expect(executedOrder, ['closure_r1', 'closure_r2']);
+
+      final r2MarkerIdx =
+          recordedCalls.indexWhere((c) => c.method == 'marker_closure_r2');
+      final stopIdx = recordedCalls.lastIndexWhere(
+        (c) => c.method == 'stopRoutineForegroundService',
+      );
+      final pressHomeIdx =
+          recordedCalls.lastIndexWhere((c) => c.method == 'pressHome');
+      final lockIdx =
+          recordedCalls.lastIndexWhere((c) => c.method == 'lockScreen');
+
+      // Teardown and Home navigation ran only once after the final queued routine completed
+      expect(
+        recordedCalls
+            .where((c) => c.method == 'stopRoutineForegroundService')
+            .length,
+        1,
+      );
+      expect(
+        recordedCalls.where((c) => c.method == 'pressHome').length,
+        1,
+      );
+      expect(stopIdx, greaterThan(r2MarkerIdx));
+      expect(pressHomeIdx, greaterThan(stopIdx));
+      expect(lockIdx, greaterThan(pressHomeIdx));
+    });
+
+    test('activeUserPolicy skip exits early without pressing Home or touching stopExecutionMode', () async {
+      final recordedCalls = <({String method, Map<String, dynamic> args})>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(accessibilityChannel, (MethodCall call) async {
+        final args = call.arguments is Map
+            ? Map<String, dynamic>.from(call.arguments as Map)
+            : <String, dynamic>{};
+        recordedCalls.add((method: call.method, args: args));
+        switch (call.method) {
+          case 'isUserInteracting':
+            return true;
+          case 'isServiceRunning':
+          case 'isScreenInteractive':
+          case 'setKeepScreenOn':
+          case 'setTaskKeepAwake':
+          case 'setShowWhenLocked':
+          case 'startRoutineForegroundService':
+          case 'stopRoutineForegroundService':
+          case 'releaseWakeLock':
+          case 'updateStopOverlay':
+          case 'pressHome':
+          case 'lockScreen':
+          case 'canScheduleExactAlarms':
+          case 'cancelRoutineAlarm':
+          case 'syncTriggerIndex':
+            return true;
+          default:
+            return false;
+        }
+      });
+
+      const routine = AutonomousRoutine(
+        id: 'skip_no_home_routine',
+        name: 'Skip When Busy',
+        description: '',
+        personaId: 'general_assistant',
+        goalPrompt: 'Run quietly',
+        successCriteria: 'Done',
+        isEnabled: true,
+        activeUserPolicy: RoutineActiveUserPolicy.skip,
+        triggers: [
+          RoutineTrigger(
+            id: 't_skip',
+            type: BuiltinTriggerTypes.newNotification,
+            isEnabled: true,
+          ),
+        ],
+      );
+      RoutineService().configureForTest(
+        initialRoutines: const [routine],
+        directoryProvider: () async => tempDir,
+        skipDiskIo: true,
+      );
+
+      var executed = false;
+      await RoutineSchedulerService().init(
+        onExecuteRoutineWithTrigger: (
+          r, {
+          wasLockedInitially = false,
+          triggerType,
+          triggerPayload,
+        }) async {
+          executed = true;
+          return 'should not run';
+        },
+      );
+
+      await RoutineSchedulerService().handleTriggerEvent(
+        TriggerEvent(
+          triggerType: BuiltinTriggerTypes.newNotification,
+          payload: {'package': 'com.whatsapp', 'title': 'Hi', 'text': 'Msg'},
+        ),
+      );
+      for (int i = 0; i < 60 && TaskQueueService().isBusy; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+
+      expect(executed, isFalse);
+      expect(recordedCalls.any((c) => c.method == 'pressHome'), isFalse);
+      expect(
+        recordedCalls.any((c) => c.method == 'stopRoutineForegroundService'),
+        isFalse,
+      );
     });
   });
 }
