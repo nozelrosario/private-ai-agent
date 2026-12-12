@@ -139,7 +139,7 @@ private-ai-agent/
 │       └── message_bubble.dart              # Markdown chat bubbles with persona badge & media attachments
 ├── local_plugins/                           # Vendored flutter_overlay_window & agent_native scaffold
 ├── test/                                    # 14 unit & widget test suites (169 tests)
-└── pubspec.yaml                             # App version (1.1.0+2033), Dart SDK ^3.10.3 & dependencies
+└── pubspec.yaml                             # App version (1.2.0+2034), Dart SDK ^3.10.3 & dependencies
 ```
 
 ---

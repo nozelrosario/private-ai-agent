@@ -1,6 +1,6 @@
 # PrivateAgent: Master Technical Knowledge Base
 
-> **Version:** `1.1.0+2033` (`pubspec.yaml`)  
+> **Version:** `1.2.0+2034` (`pubspec.yaml`)  
 > **Repository:** `nozelrosario/private-ai-agent`  
 > **Target Platform:** Android 8.0+ (API 26 to API 35+)  
 > **Framework:** Flutter (Dart SDK `^3.10.3`) + Native Android Kotlin  
@@ -80,7 +80,7 @@ flowchart TD
 ## 3. Complete File-by-File Inventory
 
 ### 3.1 Root & CI Configuration
-- `pubspec.yaml`: Project metadata (`version: 1.1.0+2033`, Dart SDK `^3.10.3`), dependencies (`http`, `speech_to_text`, `flutter_tts`, `installed_apps`, `url_launcher`, `android_intent_plus`, `flutter_contacts`, `permission_handler`, `shared_preferences`, `path_provider`, `flutter_local_notifications`, `volume_controller`, `screen_brightness`, `shizuku_api`, `share_plus`, `intl`, `flutter_overlay_window`, `flutter_markdown`), and path override for `./local_plugins/flutter_overlay_window`.
+- `pubspec.yaml`: Project metadata (`version: 1.2.0+2034`, Dart SDK `^3.10.3`), dependencies (`http`, `speech_to_text`, `flutter_tts`, `installed_apps`, `url_launcher`, `android_intent_plus`, `flutter_contacts`, `permission_handler`, `shared_preferences`, `path_provider`, `flutter_local_notifications`, `volume_controller`, `screen_brightness`, `shizuku_api`, `share_plus`, `intl`, `flutter_overlay_window`, `flutter_markdown`), and path override for `./local_plugins/flutter_overlay_window`.
 - `analysis_options.yaml`: Standard Flutter lint rules (`package:flutter_lints/flutter.yaml`).
 - `devtools_options.yaml`: Flutter DevTools extension preferences.
 - `test_parse.dart`: Standalone utility script used for testing JSON extraction edge cases.

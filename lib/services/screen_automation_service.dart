@@ -6,8 +6,8 @@ import 'trigger_registry.dart';
 
 /// Runtime application version and package identity resolved from Android.
 class AppVersionInfo {
-  static const String defaultVersionName = '1.1.0';
-  static const String defaultBuildNumber = '2033';
+  static const String defaultVersionName = '1.2.0';
+  static const String defaultBuildNumber = '2034';
 
   final String versionName;
   final String buildNumber;
