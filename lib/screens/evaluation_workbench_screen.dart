@@ -693,8 +693,10 @@ class _EvaluationWorkbenchScreenState extends State<EvaluationWorkbenchScreen>
                 ],
               ),
               const SizedBox(height: 6),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              Wrap(
+                alignment: WrapAlignment.spaceEvenly,
+                spacing: 4,
+                runSpacing: 4,
                 children: [
                   TextButton.icon(
                     onPressed: _isSandboxRunning ? null : _openEditor,
