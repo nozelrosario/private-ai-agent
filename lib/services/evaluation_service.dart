@@ -1,14 +1,19 @@
 import 'dart:convert';
 import '../models/agent_persona.dart';
+import '../models/agent_tool.dart';
 import '../models/autonomous_routine.dart';
 import '../models/custom_skill.dart';
 import '../models/golden_test.dart';
 import '../models/routine_trigger.dart';
+import 'agent_tool_registry.dart';
 import 'ai_service.dart';
+import 'app_launcher_service.dart';
 import 'custom_skill_service.dart';
 import 'persona_memory_service.dart';
 import 'persona_router_service.dart';
 import 'persona_service.dart';
+import 'screen_automation_service.dart';
+import 'shizuku_service.dart';
 import 'skill_router_service.dart';
 import 'task_prompt_builder.dart';
 import 'trigger_registry.dart';
@@ -1092,7 +1097,7 @@ Briefly describe (in 2-4 sentences) how you would handle or respond to the user 
             .clamp(0, expansion.steps.length - 1);
         recipeDirective = TaskPromptBuilder.buildRecipeDirective(
           activeRecipe: activeRecipe,
-          expandedSteps: expansion.steps,
+          expandedRecipeSteps: expansion.steps,
           recipeStepIndex: idx,
         );
       }
@@ -1123,31 +1128,31 @@ Briefly describe (in 2-4 sentences) how you would handle or respond to the user 
         }
       }
     }
-    final historyBlock = historyLines.isNotEmpty
-        ? '\nEXECUTED ACTIONS SO FAR:\n${historyLines.join('\n')}\n'
-        : '';
-    final prevResultStr = (testCase.previousActionResult != null &&
-            testCase.previousActionResult!.trim().isNotEmpty)
-        ? '\nPREVIOUS ACTION RESULT: ${testCase.previousActionResult!.trim()}\n'
-        : '';
 
     final personaModifier = persona != null
         ? TaskPromptBuilder.formatPersonaModifier(persona)
         : '';
     final systemPrompt = TaskPromptBuilder.buildTaskSystemPrompt(
-      isHitlEnabled: true,
+      toolRegistry: AgentToolRegistry(
+        screenAutomation: ScreenAutomationService(),
+        appLauncher: AppLauncherService(),
+        shizuku: ShizukuService(),
+      ),
+      origin: TaskOriginContext.homeChat(),
+      includeNotifyUser: true,
+      includeAskHuman: true,
     );
     final userPrompt = TaskPromptBuilder.buildStepUserPrompt(
       userGoal: testCase.userPrompt,
+      screenContent: screenText,
+      stepNumber: (testCase.recipeStepIndex ?? 0) + 1,
+      maxSteps: 15,
       personaModifier: personaModifier,
       triggerContextBlock: triggerBlock,
       memoryBlock: memoryBlock,
       recipeDirective: recipeDirective,
-      historyBlock: historyBlock,
-      screenContent: screenText,
-      prevResultStr: prevResultStr,
-      stepNumber: (testCase.recipeStepIndex ?? 0) + 1,
-      maxSteps: 15,
+      executedActionHistory: historyLines,
+      previousActionResult: testCase.previousActionResult,
     );
 
     if (cancelToken?.isCancelled == true) {

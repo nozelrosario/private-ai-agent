@@ -2,6 +2,7 @@ import '../models/agent_persona.dart';
 import '../models/agent_tool.dart';
 import '../models/custom_skill.dart';
 import 'agent_tool_registry.dart';
+import 'custom_skill_service.dart';
 
 /// Pure, side-effect-free formatter turning raw accessibility node lists into
 /// the exact text dumps consumed by [TaskExecutor] and [EvaluationService].
@@ -408,6 +409,7 @@ $hintLine${actionLine}Focus on accomplishing Step ${recipeStepIndex + 1}. If the
     required int stepNumber,
     required int maxSteps,
     String personaModifier = '',
+    String triggerContextBlock = '',
     String memoryBlock = '',
     String recipeDirective = '',
     List<String> executedActionHistory = const [],
@@ -423,7 +425,7 @@ $hintLine${actionLine}Focus on accomplishing Step ${recipeStepIndex + 1}. If the
             : '';
 
     return '''TASK: $userGoal
-$personaModifier$memoryBlock$recipeDirective$historyBlock
+$triggerContextBlock$personaModifier$memoryBlock$recipeDirective$historyBlock
 CURRENT SCREEN TEXT DUMP:
 $screenContent$prevResultStr$failureHint
 Step $stepNumber/$maxSteps. Look at the text dump and coordinates. What is the next action?''';

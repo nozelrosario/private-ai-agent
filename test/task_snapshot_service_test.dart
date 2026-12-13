@@ -594,7 +594,7 @@ void main() {
         shizukuService: ShizukuService(),
         onHumanInputRequired: (_) async => const HumanInputResponse(
           answered: true,
-          text: '9876',
+          value: '9876',
           channel: 'app',
         ),
       );
