@@ -487,17 +487,20 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
 
-      await GoldenTestService().saveCase(
-        GoldenTestCase(
-          id: 'gate_case_1',
-          targetType: GoldenTargetType.skill,
-          targetId: 'wifi_toggle',
-          name: 'Require wifi keyword match',
-          userPrompt: 'Turn on wifi now',
-          expectedSkillId: 'wifi_toggle',
-          expectedRequiresConfirmation: true,
-          createdAt: DateTime(2026, 4, 1),
-        ),
+      GoldenTestService().configureForTest(
+        initialCases: [
+          GoldenTestCase(
+            id: 'gate_case_1',
+            targetType: GoldenTargetType.skill,
+            targetId: 'wifi_toggle',
+            name: 'Require wifi keyword match',
+            userPrompt: 'Turn on wifi now',
+            expectedSkillId: 'wifi_toggle',
+            expectedRequiresConfirmation: true,
+            createdAt: DateTime(2026, 4, 1),
+          ),
+        ],
+        skipDiskIo: true,
       );
 
       final ai = _GoldenStubAiService(configuredFlag: false);
@@ -512,20 +515,22 @@ void main() {
         MaterialApp(
           home: Builder(
             builder: (ctx) => Scaffold(
-              body: ElevatedButton(
-                onPressed: () async {
-                  poppedResult = await Navigator.push<bool>(
-                    ctx,
-                    MaterialPageRoute(
-                      builder: (_) => EvaluationWorkbenchScreen(
-                        aiService: ai,
-                        candidateSkill: wifiDraftRegressed,
-                        originalSkill: wifiOriginal,
+              body: Center(
+                child: ElevatedButton(
+                  onPressed: () async {
+                    poppedResult = await Navigator.push<bool>(
+                      ctx,
+                      MaterialPageRoute(
+                        builder: (_) => EvaluationWorkbenchScreen(
+                          aiService: ai,
+                          candidateSkill: wifiDraftRegressed,
+                          originalSkill: wifiOriginal,
+                        ),
                       ),
-                    ),
-                  );
-                },
-                child: const Text('Open Workbench'),
+                    );
+                  },
+                  child: const Text('Open Workbench'),
+                ),
               ),
             ),
           ),

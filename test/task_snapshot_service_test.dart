@@ -270,7 +270,7 @@ void main() {
       );
       expect(svc.retentionDays, 90);
       expect(svc.maxMb, 10);
-      expect(svc.excludedPackages, ['com.bank.app', 'com.auth']);
+      expect(svc.excludedPackages, ['com.auth', 'com.bank.app']);
       expect(svc.isAnyPackageExcluded(['com.android.systemui', 'COM.BANK.APP']),
           isTrue);
 
