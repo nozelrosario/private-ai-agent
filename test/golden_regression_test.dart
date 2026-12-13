@@ -550,7 +550,15 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Target Fixture Key: wifi_toggle (1 case)'), findsOneWidget);
+      await tester.ensureVisible(find.text('Run Suite (1)'));
       await tester.tap(find.text('Run Suite (1)'));
+      await tester.pumpAndSettle();
+      expect(find.text('Regressed: 1'), findsOneWidget);
+      await tester.dragUntilVisible(
+        find.text('REGRESSED'),
+        find.byType(ListView).first,
+        const Offset(0, -150),
+      );
       await tester.pumpAndSettle();
       expect(find.text('REGRESSED'), findsOneWidget);
 
