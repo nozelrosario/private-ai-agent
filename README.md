@@ -161,12 +161,13 @@ Tap **Teach Skill** in the Skills editor/hub to record live Android accessibilit
 
 ---
 
-### 4. Evaluation Workbench (Diff, Dry-Run & Live Sandbox)
+### 4. Evaluation Workbench (Diff, Dry-Run, Regression & Live Sandbox)
 
-Before promoting an AI draft or edited candidate, open **Evaluate** (`EvaluationWorkbenchScreen`) with 3 tabs:
+Before promoting an AI draft or edited candidate, open **Evaluate** (`EvaluationWorkbenchScreen`) with 4 tabs:
 1. **Diff & Audit:** Side-by-side field diffs, parameter/skill additions/removals, step-level recipe changes, confirmation gate delta highlights, and the AI enhancement rationale.
 2. **Dry-Run:** Simulates `SkillRouterService` matching, parameter extraction, composable sub-skill expansion warnings (e.g., missing sub-skills or cyclic references), or `Persona` routing + prompt preview against test prompts without touching the screen.
-3. **Live Test:** Runs `TaskExecutor.executeTask` on-device in isolated `sandboxSkill` / `sandboxPersona` mode—bypassing `SkillMemoryService` writes and keeping `PersonaMemoryService` strictly read-only. From the workbench bar you can **Promote Draft**, **Save as New**, or **Discard**.
+3. **Regression:** Runs local-only golden fixtures (`golden_tests.json`, never exported in transfer bundles) comparing Original vs Candidate via zero-HTTP deterministic routing/confirmation checks plus optional single-step LLM decision verification, with a pre-save soft warning dialog if regressions appear.
+4. **Live Test:** Runs `TaskExecutor.executeTask` on-device in isolated `sandboxSkill` / `sandboxPersona` mode—bypassing `SkillMemoryService` writes and keeping `PersonaMemoryService` strictly read-only. From the workbench bar you can **Promote Draft**, **Save as New**, or **Discard**.
 
 ---
 
@@ -298,7 +299,7 @@ All UI automation requests—from **Home Chat**, **Telegram**, **Floating Overla
   - **Stop Current Task (Advance Queue):** Tap the floating **`⏹ Stop`** pill, tap Notification **Emergency Stop**, tap **Stop** in Home Screen, or send `/stop`, `"stop"`, `"stop task"`, `"cancel task"`, or `"abort"` via Telegram (quote-replying `"cancel"` to a specific HITL prompt targets only that checkpoint instead of killing active execution). Aborts delays, HTTP/AI races, and pre-queue confirmation prompts immediately, then starts the next queued task.
   - **Stop All & Clear Queue:** Send `/stop all`, `"stop all"`, or `"clear queue"` in Telegram, or tap **Clear All** in the **Queue** tab (`TaskHistoryScreen`), flushing both queued and `waitingTasks` entries.
   - **Clean Post-Routine Closure (`isBusyBeyondCurrentTask`):** Once the final queued task or criteria-triggered routine finishes, `RoutineSchedulerService` synchronously ends foreground execution mode (`MacroForegroundService.endExecutionModeSync()`), releases bright wake locks and invisible `FLAG_KEEP_SCREEN_ON` overlays, removes the floating **`⏹ Stop`** pill, returns criteria-triggered / Telegram runs to the Home screen (`pressHome()` / `moveTaskToBack()`), and either re-locks the device (if it started locked) or leaves normal Android display timeout active.
-- **Execution Queue & Rich History (`TaskHistoryScreen`):** View the active task, **`WAITING FOR HUMAN INPUT`** cards (with expiry countdown, origin badge, **Respond**, and **Cancel** actions), queued task sources (`Telegram`, `Scheduled Routine`, `Manual Routine`, `App Chat`, `Overlay`, `External Trigger`) with `Seq #N` priority badges on queued automated routines, step-by-step reasoning/evaluator traces with `ask_human`/`notify_user` badges and per-step/total LLM latency timings, and 1-tap **Copy Trace**.
+- **Execution Queue, Visual Snapshots & Rich History (`TaskHistoryScreen`):** View the active task, **`WAITING FOR HUMAN INPUT`** cards (with expiry countdown, origin badge, **Respond**, and **Cancel** actions), queued task sources (`Telegram`, `Scheduled Routine`, `Manual Routine`, `App Chat`, `Overlay`, `External Trigger`) with `Seq #N` priority badges on queued automated routines, step-by-step reasoning/evaluator/bounds traces with opt-in cache-backed pre-action thumbnails (`Off` by default in Settings → *Visual Step Snapshots*, zoomable vector overlay inspector, and 1-tap **"Save Step as Golden Case"**), `ask_human`/`notify_user` badges, per-step/total LLM latency timings, and 1-tap **Copy Trace**.
 
 ---
 

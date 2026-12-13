@@ -94,6 +94,69 @@ class SkillRouterService {
     );
   }
 
+  /// Orders custom user skills before built-in system templates.
+  static List<CustomSkill> orderSkills(List<CustomSkill> skills) => [
+        ...skills.where((s) => !s.isSystemTemplate),
+        ...skills.where((s) => s.isSystemTemplate),
+      ];
+
+  /// Returns the first keyword-matching skill in [orderedSkills], or `null`.
+  static CustomSkill? findKeywordCandidate(
+    String userGoal,
+    List<CustomSkill> orderedSkills,
+  ) {
+    final lowerGoal = userGoal.toLowerCase();
+    for (final skill in orderedSkills) {
+      for (final kw in skill.triggerKeywords) {
+        if (kw.trim().isNotEmpty && lowerGoal.contains(kw.toLowerCase())) {
+          return skill;
+        }
+      }
+    }
+    return null;
+  }
+
+  /// Zero-HTTP deterministic skill matcher for offline regression checks.
+  ///
+  /// Matches enabled skills by keyword order, succeeding only when every
+  /// required parameter has a value in [manualParameters] or a `defaultValue`.
+  static SkillMatchResult? matchOfflineDeterministic({
+    required String userGoal,
+    required List<CustomSkill> availableSkills,
+    Map<String, String> manualParameters = const {},
+  }) {
+    final enabled = availableSkills.where((s) => s.isEnabled).toList();
+    if (enabled.isEmpty) return null;
+
+    final ordered = orderSkills(enabled);
+    final candidate = findKeywordCandidate(userGoal, ordered);
+    if (candidate == null) return null;
+
+    final resolved = <String, String>{};
+    for (final p in candidate.parameters) {
+      final manual = manualParameters[p.name];
+      if (manual != null && manual.isNotEmpty) {
+        resolved[p.name] = manual;
+      } else if (p.defaultValue != null && p.defaultValue!.isNotEmpty) {
+        resolved[p.name] = p.defaultValue!;
+      } else if (p.isRequired) {
+        return null;
+      }
+    }
+    manualParameters.forEach((k, v) {
+      if (v.isNotEmpty && !resolved.containsKey(k)) {
+        resolved[k] = v;
+      }
+    });
+
+    return SkillMatchResult(
+      skill: candidate,
+      extractedParameters: resolved,
+      confidence: 0.75,
+      matchSource: 'keyword_offline',
+    );
+  }
+
   /// Evaluates [userGoal] against an explicit [availableSkills] list.
   /// Used both for live routing and isolated Dry-Run / Sandbox simulations.
   Future<SkillMatchResult?> routeTaskWithSkills(
@@ -114,25 +177,13 @@ class SkillRouterService {
     }
 
     // Prioritize user-created skills before built-in system templates
-    final orderedSkills = [
-      ...availableSkills.where((s) => !s.isSystemTemplate),
-      ...availableSkills.where((s) => s.isSystemTemplate),
-    ];
+    final orderedSkills = orderSkills(availableSkills);
     final offeredIds = orderedSkills.map((s) => s.id).toList();
     final offeredNames = orderedSkills.map((s) => s.name).toList();
 
     // Fast-path keyword check for deterministic fallback if LLM fails
-    final lowerGoal = userGoal.toLowerCase();
-    CustomSkill? keywordCandidate;
-    for (final skill in orderedSkills) {
-      for (final kw in skill.triggerKeywords) {
-        if (kw.trim().isNotEmpty && lowerGoal.contains(kw.toLowerCase())) {
-          keywordCandidate = skill;
-          break;
-        }
-      }
-      if (keywordCandidate != null) break;
-    }
+    final CustomSkill? keywordCandidate =
+        findKeywordCandidate(userGoal, orderedSkills);
 
     final skillsSchema = orderedSkills
         .map((s) => {

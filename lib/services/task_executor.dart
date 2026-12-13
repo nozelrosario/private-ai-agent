@@ -24,6 +24,291 @@ import 'custom_skill_service.dart';
 import 'trigger_registry.dart';
 import '../models/agent_tool.dart';
 import 'agent_tool_registry.dart';
+import 'snapshot_settings_service.dart';
+import 'task_prompt_builder.dart';
+import 'task_snapshot_service.dart';
+
+class _CapturedStepMeta {
+  final int stepNumber;
+  final List<int>? screenSize;
+  final String? screenPackage;
+  final List<Map<String, dynamic>>? boundedDumpSnapshot;
+  final bool suppressed;
+  BufferedStepSnapshot? pendingEveryStepFrame;
+  List<int>? targetBounds;
+  List<int>? clickedBounds;
+  List<double>? tapPoint;
+  String? snapshotPath;
+
+  _CapturedStepMeta({
+    required this.stepNumber,
+    this.screenSize,
+    this.screenPackage,
+    this.boundedDumpSnapshot,
+    this.suppressed = false,
+    this.pendingEveryStepFrame,
+  });
+
+  void applyVisualFields(Map<String, dynamic> traceMap) {
+    if (suppressed) return;
+    if (snapshotPath != null) traceMap['snapshot_path'] = snapshotPath;
+    if (screenSize != null) traceMap['screen_size'] = screenSize;
+    if (targetBounds != null) traceMap['target_bounds'] = targetBounds;
+    if (clickedBounds != null) traceMap['clicked_bounds'] = clickedBounds;
+    if (tapPoint != null) traceMap['tap_point'] = tapPoint;
+    if (screenPackage != null && screenPackage!.isNotEmpty) {
+      traceMap['screen_package'] = screenPackage;
+    }
+  }
+}
+
+class _RunVisualTracker {
+  final String runId;
+  final SnapshotCaptureMode captureMode;
+  final bool isSandboxMode;
+  final bool hasAccessibility;
+  final ScreenAutomationService screenService;
+  final TaskSnapshotService snapshotService;
+
+  final Map<int, _CapturedStepMeta> _metaByStep = {};
+  final Map<int, Map<String, dynamic>> _traceEntriesByStep = {};
+
+  _RunVisualTracker({
+    required this.runId,
+    required this.captureMode,
+    required this.isSandboxMode,
+    required this.hasAccessibility,
+    required this.screenService,
+    required this.snapshotService,
+  }) {
+    if (captureActive) {
+      snapshotService.registerActiveRun(runId);
+    }
+  }
+
+  bool get captureActive =>
+      !isSandboxMode && hasAccessibility && captureMode != SnapshotCaptureMode.off;
+
+  Future<void> captureAfterScreenRead({
+    required int stepNumber,
+    required ScreenSnapshot snapshot,
+    required List<String> sensitiveValues,
+    required bool verboseTraceEnabled,
+  }) async {
+    if (!captureActive) return;
+
+    const ownPkgs = {'com.orailnoor.privateagent', 'com.orailnoor.privateagent.beta'};
+    final currentPkg = snapshot.packageName;
+    final isOwnForeground =
+        ownPkgs.contains(currentPkg) || snapshot.visiblePackages.any(ownPkgs.contains);
+    final settings = SnapshotSettingsService();
+    final isExcluded = settings.isAnyPackageExcluded(snapshot.visiblePackages) ||
+        (currentPkg != null && settings.isAnyPackageExcluded([currentPkg]));
+
+    if (snapshot.hasVisiblePasswordField ||
+        isOwnForeground ||
+        isExcluded ||
+        sensitiveValues.isNotEmpty) {
+      snapshotService.clearCurrentStepFrame(runId, stepNumber: stepNumber);
+      _metaByStep[stepNumber] = _CapturedStepMeta(
+        stepNumber: stepNumber,
+        suppressed: true,
+      );
+      return;
+    }
+
+    final thumb = await screenService.takeThumbnailScreenshot();
+    final boundedDump = verboseTraceEnabled
+        ? ScreenFormatter.boundNodesSnapshot(
+            snapshot.nodes,
+            sensitiveValues: sensitiveValues,
+          )
+        : null;
+
+    if (thumb == null) {
+      snapshotService.clearCurrentStepFrame(runId, stepNumber: stepNumber);
+      _metaByStep[stepNumber] = _CapturedStepMeta(
+        stepNumber: stepNumber,
+        screenPackage: currentPkg,
+        boundedDumpSnapshot: boundedDump,
+      );
+      return;
+    }
+
+    BufferedStepSnapshot? pendingFrame;
+    if (captureMode == SnapshotCaptureMode.failuresAndHitl) {
+      snapshotService.bufferFrame(
+        runId,
+        stepNumber: stepNumber,
+        jpegBytes: thumb.bytes,
+        screenWidth: thumb.screenWidth,
+        screenHeight: thumb.screenHeight,
+        screenPackage: currentPkg,
+      );
+    } else if (captureMode == SnapshotCaptureMode.everyStep) {
+      pendingFrame = BufferedStepSnapshot(
+        stepNumber: stepNumber,
+        jpegBytes: thumb.bytes,
+        screenWidth: thumb.screenWidth,
+        screenHeight: thumb.screenHeight,
+        screenPackage: currentPkg,
+        capturedAt: DateTime.now(),
+      );
+    }
+
+    _metaByStep[stepNumber] = _CapturedStepMeta(
+      stepNumber: stepNumber,
+      screenSize: [thumb.screenWidth, thumb.screenHeight],
+      screenPackage: currentPkg,
+      boundedDumpSnapshot: boundedDump,
+      pendingEveryStepFrame: pendingFrame,
+    );
+  }
+
+  void recordActionBounds(
+    int stepNumber, {
+    List<int>? targetBounds,
+    List<int>? clickedBounds,
+    List<double>? tapPoint,
+  }) {
+    final meta = _metaByStep[stepNumber];
+    if (meta == null || meta.suppressed) return;
+    if (targetBounds != null) meta.targetBounds = targetBounds;
+    if (clickedBounds != null) meta.clickedBounds = clickedBounds;
+    if (tapPoint != null) meta.tapPoint = tapPoint;
+  }
+
+  void discardStep(
+    int stepNumber, {
+    bool clearRunBuffer = false,
+    Map<String, dynamic>? debugPayload,
+  }) {
+    final meta = _metaByStep[stepNumber];
+    if (meta != null) {
+      meta.pendingEveryStepFrame = null;
+      if (clearRunBuffer) {
+        _metaByStep[stepNumber] = _CapturedStepMeta(
+          stepNumber: stepNumber,
+          suppressed: true,
+        );
+      }
+    }
+    if (clearRunBuffer) {
+      snapshotService.discardRun(runId);
+      if (captureActive) {
+        snapshotService.registerActiveRun(runId);
+      }
+      debugPayload?.remove('screen_dump_snapshot');
+    } else {
+      snapshotService.clearCurrentStepFrame(runId, stepNumber: stepNumber);
+    }
+  }
+
+  Future<void> handleStepOutcome(
+    int stepNumber,
+    Map<String, dynamic> traceMap, {
+    required bool isUiAction,
+    required bool isFailure,
+    required bool isNonSensitiveHitl,
+    Map<String, dynamic>? debugPayload,
+  }) async {
+    _traceEntriesByStep[stepNumber] = traceMap;
+    if (!captureActive) return;
+
+    final meta = _metaByStep[stepNumber];
+    if (meta == null || meta.suppressed) return;
+
+    if (debugPayload != null &&
+        meta.boundedDumpSnapshot != null &&
+        meta.boundedDumpSnapshot!.isNotEmpty) {
+      debugPayload['screen_dump_snapshot'] = meta.boundedDumpSnapshot;
+    }
+
+    if (isFailure) {
+      if (captureMode == SnapshotCaptureMode.everyStep &&
+          meta.pendingEveryStepFrame != null) {
+        final frame = meta.pendingEveryStepFrame!;
+        meta.pendingEveryStepFrame = null;
+        meta.snapshotPath = await snapshotService.commitFrame(runId, frame);
+        meta.applyVisualFields(traceMap);
+      } else if (captureMode == SnapshotCaptureMode.failuresAndHitl) {
+        final committed = await snapshotService.commitBufferedFrames(runId);
+        for (final entry in committed.entries) {
+          final stepMeta = _metaByStep[entry.key];
+          final stepTrace = _traceEntriesByStep[entry.key];
+          if (stepMeta != null) {
+            stepMeta.snapshotPath = entry.value;
+            if (stepTrace != null) {
+              stepMeta.applyVisualFields(stepTrace);
+            }
+          }
+        }
+        // Always ensure failing step visual fields apply even if thumbnail skipped
+        if (!committed.containsKey(stepNumber)) {
+          meta.applyVisualFields(traceMap);
+        }
+      }
+      return;
+    }
+
+    if (isNonSensitiveHitl) {
+      if (!HitlSettingsService().allowScreenshots) {
+        meta.pendingEveryStepFrame = null;
+        snapshotService.clearCurrentStepFrame(runId, stepNumber: stepNumber);
+        return;
+      }
+      if (captureMode == SnapshotCaptureMode.everyStep &&
+          meta.pendingEveryStepFrame != null) {
+        final frame = meta.pendingEveryStepFrame!;
+        meta.pendingEveryStepFrame = null;
+        meta.snapshotPath = await snapshotService.commitFrame(runId, frame);
+      } else if (captureMode == SnapshotCaptureMode.failuresAndHitl) {
+        meta.snapshotPath =
+            await snapshotService.commitStepFromBuffer(runId, stepNumber);
+      }
+      meta.applyVisualFields(traceMap);
+      return;
+    }
+
+    if (isUiAction) {
+      if (captureMode == SnapshotCaptureMode.everyStep &&
+          meta.pendingEveryStepFrame != null) {
+        final frame = meta.pendingEveryStepFrame!;
+        meta.pendingEveryStepFrame = null;
+        meta.snapshotPath = await snapshotService.commitFrame(runId, frame);
+        meta.applyVisualFields(traceMap);
+      }
+      // Under failures_and_hitl, successful UI steps keep frames only in ring buffer
+      return;
+    }
+
+    // Non-UI tools, done, wait: drop pending frame so non-UI steps aren't saved
+    meta.pendingEveryStepFrame = null;
+    snapshotService.clearCurrentStepFrame(runId, stepNumber: stepNumber);
+  }
+
+  Future<void> flushOnTerminalFailure() async {
+    if (!captureActive || captureMode != SnapshotCaptureMode.failuresAndHitl) {
+      return;
+    }
+    final committed = await snapshotService.commitBufferedFrames(runId);
+    for (final entry in committed.entries) {
+      final stepMeta = _metaByStep[entry.key];
+      final stepTrace = _traceEntriesByStep[entry.key];
+      if (stepMeta != null && stepTrace != null) {
+        stepMeta.snapshotPath = entry.value;
+        stepMeta.applyVisualFields(stepTrace);
+      }
+    }
+  }
+
+  void dispose() {
+    snapshotService.discardRun(runId);
+    if (!isSandboxMode && captureMode != SnapshotCaptureMode.off) {
+      unawaited(snapshotService.pruneByPolicy());
+    }
+  }
+}
 
 /// Structured progress update emitted while executing an autonomous routine.
 class RoutineProgressUpdate {
@@ -184,48 +469,7 @@ class TaskExecutor {
     return _cancelled ? null : result;
   }
 
-  static const String _taskSystemPrompt = '''
-You are a phone automation agent. You are given a TASK and the current SCREEN content.
-You must decide what single action to take next to accomplish the task.
-
-Respond with ONLY a JSON object (no markdown, no code fences):
-{
-  "action": "action_name",
-  "params": {"key": "value"},
-  "reasoning": "why you chose this action",
-  "is_complete": false,
-  "final_response": "optional full answer or extracted text for the user when completing an informational task"
-}
-
-Available actions:
-- click_text: {"text": "exact text to click"} - Click an element by its visible text
-- click_at: {"x": 540, "y": 960} - Click at screen coordinates (use bounds from screen dump)
-- type_text: {"text": "hello", "field_hint": "optional hint"} - Type into the focused/first edit field
-- press_enter: {} - Press the Enter/Search key on the keyboard to submit a search/form
-- scroll: {"direction": "down"} - Scroll down/up on the current view
-- swipe: {"startX": 540, "startY": 2000, "endX": 540, "endY": 500} - Swipe from start to end coordinates (e.g. open app drawer, navigate carousels)
-- press_back: {} - Press the back button
-- press_home: {} - Press the home button
-- open_app: {"app_name": "WhatsApp"} - Open an app
-- lock_screen: {} - Lock the phone screen (ONLY use when the user deliberately asks to lock the phone)
-- wait: {} - Wait a moment for content to load
-- done: {} - Task is complete
-
-Rules:
-- You will receive a TEXT DUMP of the accessibility tree containing exact text strings and center coordinates.
-- ALWAYS use the text dump to decide your next action.
-- If you need to click something, prefer using `click_text`. If the element does not have text, use `click_at` with the coordinates provided in the text dump.
-- When typing in a search box, you MUST click it first, wait a step, and THEN type.
-- After typing a search query, use `press_enter` once. If the screen does not change, click the exact visible suggestion text. Do not repeat the same submit action more than twice.
-- Never scroll or swipe more than three times in a row. After three scrolls, choose the best visible result or take a different action instead of continuing to browse indefinitely.
-- Set is_complete=true ONLY when the task is fully done.
-- Once a message has been typed and Send is clicked, NEVER click Send or a Voice/Mic button again — immediately return {"action": "done", "is_complete": true}.
-- When finishing an informational/reading task (e.g., summarizing messages, reading emails, checking values on screen), include the complete extracted details in "final_response".
-- If you need to find something by scrolling, scroll and then check the screen again.
-- If you need to open an app (like Wikipedia, Spotify, etc.) and you cannot find it after a couple of scrolls, ASSUME it is not installed. Immediately open Chrome or Google to search for the info on the web instead.
-- If stuck after 3 attempts, set is_complete=true and explain in reasoning.
-- Keep reasoning very brief (1 sentence)
-''';
+  static const String _taskSystemPrompt = TaskPromptBuilder.baseTaskSystemPrompt;
 
   bool get isHitlEnabled =>
       onHumanInputRequired != null || onNotifyHuman != null;
@@ -239,28 +483,13 @@ Rules:
   }
 
   String _buildTaskSystemPrompt() {
-    final buf = StringBuffer(_taskSystemPrompt);
-    buf.writeln();
-    buf.writeln(_toolRegistry.buildTaskLoopToolsPrompt(origin: _effectiveOriginContext));
-    if (!isHitlEnabled) return buf.toString();
-    final channelDesc = hitlChannelLabel ?? _effectiveOriginContext.channelLabel;
-    buf.writeln('\nHUMAN-IN-THE-LOOP TOOLS (Channel: $channelDesc):');
-    if (onNotifyHuman != null) {
-      buf.writeln(
-        '- notify_user: {"message": "concise status update", "include_screenshot": false} - Send a non-blocking update to the user and immediately continue working (do not wait for a reply).',
-      );
-    }
-    if (onHumanInputRequired != null) {
-      buf.writeln(
-        '- ask_human: {"question": "clear question for user", "input_type": "confirm|choice|text", "options": ["Option A", "Option B"], "include_screenshot": true, "sensitive": false} - Pause execution and wait for user approval, missing info, CAPTCHA/2FA/OTP (set "sensitive": true for OTP/passwords/secret codes so values are redacted from logs/memory), or a choice. Set is_complete=false when calling ask_human.',
-      );
-    }
-    buf.writeln(
-      'HITL Rules:\n'
-      '- Only call ask_human when genuinely blocked, facing ambiguity, missing required details/2FA, or before high-risk irreversible actions (purchases, deletions, unfamiliar recipients).\n'
-      '- When ask_human returns HUMAN REPLY, act immediately on the provided answer on your next step.',
+    return TaskPromptBuilder.buildTaskSystemPrompt(
+      toolRegistry: _toolRegistry,
+      origin: _effectiveOriginContext,
+      includeNotifyUser: onNotifyHuman != null,
+      includeAskHuman: onHumanInputRequired != null,
+      hitlChannelLabel: hitlChannelLabel,
     );
-    return buf.toString();
   }
 
   static String _redactSensitiveText(String text, List<String> secrets) {
@@ -300,6 +529,7 @@ Rules:
     AgentPersona? sandboxPersona,
     AgentPersona? overridePersona,
     Map<String, String>? sandboxParameters,
+    String? runId,
   }) async {
     _cancelled = false;
     _cancelCompleter = Completer<void>();
@@ -315,6 +545,7 @@ Rules:
         sandboxPersona: sandboxPersona,
         overridePersona: overridePersona,
         sandboxParameters: sandboxParameters,
+        runId: runId,
       );
     } finally {
       await _screenService.setTaskKeepAwake(false, owner: 'task_executor');
@@ -327,6 +558,7 @@ Rules:
     AgentPersona? sandboxPersona,
     AgentPersona? overridePersona,
     Map<String, String>? sandboxParameters,
+    String? runId,
   }) async {
     final isSandboxMode = sandboxSkill != null || sandboxPersona != null;
     final effectivePersona = sandboxPersona ??
@@ -359,6 +591,18 @@ Rules:
       "[TaskExecutor] Accessibility service isRunning = $isRunning",
     );
 
+    await SnapshotSettingsService().init();
+    final visual = _RunVisualTracker(
+      runId: (runId != null && runId.isNotEmpty)
+          ? runId
+          : 'run_${DateTime.now().microsecondsSinceEpoch}',
+      captureMode: SnapshotSettingsService().captureMode,
+      isSandboxMode: isSandboxMode,
+      hasAccessibility: _hasAccessibility,
+      screenService: _screenService,
+      snapshotService: TaskSnapshotService(),
+    );
+
     final results = <String>[];
     final executionTrace = <dynamic>[];
     final List<Map<String, dynamic>> memoryObservations = [];
@@ -381,6 +625,9 @@ Rules:
         inFlightStepDebug?['llm_duration_ms'] ??= partialMs;
         activeLlmStopwatch = null;
       }
+      if (status == 'Failed' || status == 'Timeout') {
+        await visual.flushOnTerminalFailure();
+      }
       if (executionTrace.isNotEmpty && executionTrace.first is Map) {
         final summary = executionTrace.first as Map<String, dynamic>;
         summary['run_duration_ms'] = runStopwatch.elapsedMilliseconds;
@@ -392,6 +639,7 @@ Rules:
         totalTokens,
         stepsTaken,
         executionTrace.isNotEmpty ? executionTrace : results,
+        runId: visual.runId,
       );
     }
 
@@ -617,8 +865,13 @@ Rules:
           return 'Task cancelled.';
         }
 
-        // 1. Read the current screen text (cancellable)
-        final screenContent = await _readScreenForTask(userGoal);
+        // 1. Read the current screen text + pre-action snapshot metadata (cancellable)
+        final screenContent = await _readScreenWithVisual(
+          userGoal,
+          visual: visual,
+          stepNumber: step + 1,
+          sensitiveValues: sensitiveValues,
+        );
         if (screenContent == null || _cancelled) {
           return 'Task cancelled.';
         }
@@ -962,6 +1215,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
             'info': blockedResult,
             'timestamp': DateTime.now().toIso8601String(),
           });
+          visual.discardStep(step + 1);
           consecutiveFailures = 3;
           lastFailedAction = action;
           lastAction = action;
@@ -997,6 +1251,22 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
 
         // 4.5 Handle native HITL tools before screen-action execution / is_complete
         if (action == SkillActionTypes.notifyUser) {
+          final notifyTrace = <String, dynamic>{
+            'step': step + 1,
+            'action': action,
+            'params': _redactParams(params, sensitiveValues),
+            'reasoning': _redactSensitiveText(reasoning, sensitiveValues),
+            if (stepDebugPayload != null) 'debug': stepDebugPayload,
+            'timestamp': DateTime.now().toIso8601String(),
+          };
+          await visual.handleStepOutcome(
+            step + 1,
+            notifyTrace,
+            isUiAction: false,
+            isFailure: false,
+            isNonSensitiveHitl: true,
+            debugPayload: stepDebugPayload,
+          );
           final notifyOutcome = await _handleNotifyUserAction(
             params: params,
             reasoning: reasoning,
@@ -1015,16 +1285,12 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
           executedActionHistory.add(
             'Step ${step + 1}: ${_formatActionDescription(action, safeParams)} -> $safeResult',
           );
-          executionTrace.add({
-            'step': step + 1,
-            'action': action,
-            'params': safeParams,
-            'reasoning': safeReasoning,
-            'result': safeResult,
-            'status': notifyOutcome.success ? 'success' : 'failed',
-            if (stepDebugPayload != null) 'debug': stepDebugPayload,
-            'timestamp': DateTime.now().toIso8601String(),
-          });
+          notifyTrace['params'] = safeParams;
+          notifyTrace['reasoning'] = safeReasoning;
+          notifyTrace['result'] = safeResult;
+          notifyTrace['status'] = notifyOutcome.success ? 'success' : 'failed';
+          notifyTrace['timestamp'] = DateTime.now().toIso8601String();
+          executionTrace.add(notifyTrace);
           inFlightStepDebug = null;
           _recordObservation(
             memoryObservations,
@@ -1080,6 +1346,31 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
 
         if (action == SkillActionTypes.askHuman) {
           usedAskHuman = true;
+          final isSensitiveAsk = params['sensitive'] == true;
+          final askTrace = <String, dynamic>{
+            'step': step + 1,
+            'action': action,
+            'params': _redactParams(params, sensitiveValues),
+            'reasoning': _redactSensitiveText(reasoning, sensitiveValues),
+            if (stepDebugPayload != null) 'debug': stepDebugPayload,
+            'timestamp': DateTime.now().toIso8601String(),
+          };
+          if (isSensitiveAsk) {
+            visual.discardStep(
+              step + 1,
+              clearRunBuffer: true,
+              debugPayload: stepDebugPayload,
+            );
+          } else {
+            await visual.handleStepOutcome(
+              step + 1,
+              askTrace,
+              isUiAction: false,
+              isFailure: false,
+              isNonSensitiveHitl: true,
+              debugPayload: stepDebugPayload,
+            );
+          }
           final askOutcome = await _handleAskHumanAction(
             params: params,
             reasoning: reasoning,
@@ -1096,24 +1387,22 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
           executedActionHistory.add(
             'Step ${step + 1}: ${_formatActionDescription(action, safeParams)} -> $safeResult',
           );
-          executionTrace.add({
-            'step': step + 1,
-            'action': action,
-            'params': safeParams,
-            'reasoning': safeReasoning,
-            'result': safeResult,
-            'status': askOutcome.cancelled
-                ? 'cancelled'
-                : (askOutcome.timedOut
-                      ? 'timeout'
-                      : (askOutcome.success ? 'success' : 'failed')),
-            if (askOutcome.response.channel != null)
-              'hitl_channel': askOutcome.response.channel,
-            if (askOutcome.response.waitDurationMs != null)
-              'hitl_wait_ms': askOutcome.response.waitDurationMs,
-            if (stepDebugPayload != null) 'debug': stepDebugPayload,
-            'timestamp': DateTime.now().toIso8601String(),
-          });
+          askTrace['params'] = safeParams;
+          askTrace['reasoning'] = safeReasoning;
+          askTrace['result'] = safeResult;
+          askTrace['status'] = askOutcome.cancelled
+              ? 'cancelled'
+              : (askOutcome.timedOut
+                    ? 'timeout'
+                    : (askOutcome.success ? 'success' : 'failed'));
+          if (askOutcome.response.channel != null) {
+            askTrace['hitl_channel'] = askOutcome.response.channel;
+          }
+          if (askOutcome.response.waitDurationMs != null) {
+            askTrace['hitl_wait_ms'] = askOutcome.response.waitDurationMs;
+          }
+          askTrace['timestamp'] = DateTime.now().toIso8601String();
+          executionTrace.add(askTrace);
           inFlightStepDebug = null;
           _recordObservation(
             memoryObservations,
@@ -1195,7 +1484,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
           }
 
           results.add('Step ${step + 1}: $safeResult ($safeReasoning)');
-          executionTrace.add({
+          final toolTrace = <String, dynamic>{
             'step': step + 1,
             'action': action,
             'params': safeParams,
@@ -1204,7 +1493,16 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
             'status': toolResult.success ? 'success' : 'failed',
             if (stepDebugPayload != null) 'debug': stepDebugPayload,
             'timestamp': DateTime.now().toIso8601String(),
-          });
+          };
+          await visual.handleStepOutcome(
+            step + 1,
+            toolTrace,
+            isUiAction: false,
+            isFailure: !toolResult.success,
+            isNonSensitiveHitl: false,
+            debugPayload: stepDebugPayload,
+          );
+          executionTrace.add(toolTrace);
           inFlightStepDebug = null;
           _recordObservation(
             memoryObservations,
@@ -1269,7 +1567,12 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
         switch (action) {
           case 'click_text':
             final text = params['text'] as String? ?? '';
-            success = await _screenService.clickByText(text);
+            success = await _executeTrackedUiAction(
+              action,
+              params,
+              stepNumber: step + 1,
+              visual: visual,
+            );
             actionResult = success
                 ? 'Clicked "$text"'
                 : 'Could not find "$text" to click';
@@ -1278,14 +1581,23 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
           case 'click_at':
             final x = (params['x'] as num?)?.toDouble() ?? 0;
             final y = (params['y'] as num?)?.toDouble() ?? 0;
-            success = await _screenService.clickAt(x, y);
+            success = await _executeTrackedUiAction(
+              action,
+              params,
+              stepNumber: step + 1,
+              visual: visual,
+            );
             actionResult = success ? 'Clicked at ($x, $y)' : 'Click failed';
             break;
 
           case 'type_text':
             final text = params['text'] as String? ?? '';
-            final hint = params['field_hint'] as String?;
-            success = await _screenService.typeText(text, fieldHint: hint);
+            success = await _executeTrackedUiAction(
+              action,
+              params,
+              stepNumber: step + 1,
+              visual: visual,
+            );
             actionResult = success ? 'Typed "$text"' : 'Could not type text';
             break;
 
@@ -1339,7 +1651,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
             success = await _screenService.lockScreen();
             actionResult = success ? 'Screen locked' : 'Failed to lock screen';
             if (success) {
-              executionTrace.add({
+              final lockTrace = <String, dynamic>{
                 'step': step + 1,
                 'action': action,
                 'params': params,
@@ -1348,7 +1660,16 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
                 'status': 'success',
                 if (stepDebugPayload != null) 'debug': stepDebugPayload,
                 'timestamp': DateTime.now().toIso8601String(),
-              });
+              };
+              await visual.handleStepOutcome(
+                step + 1,
+                lockTrace,
+                isUiAction: true,
+                isFailure: false,
+                isNonSensitiveHitl: false,
+                debugPayload: stepDebugPayload,
+              );
+              executionTrace.add(lockTrace);
               inFlightStepDebug = null;
               results.add('Step ${step + 1}: $actionResult ($reasoning)');
               await logTerminalHistory('Success', step + 1);
@@ -1405,7 +1726,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
               'Task Completed',
               doneSummary,
             );
-            executionTrace.add({
+            final doneTrace = <String, dynamic>{
               'step': step + 1,
               'action': 'done',
               'params': safeDoneParams,
@@ -1414,7 +1735,16 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
               'status': 'success',
               if (stepDebugPayload != null) 'debug': stepDebugPayload,
               'timestamp': DateTime.now().toIso8601String(),
-            });
+            };
+            await visual.handleStepOutcome(
+              step + 1,
+              doneTrace,
+              isUiAction: false,
+              isFailure: false,
+              isNonSensitiveHitl: false,
+              debugPayload: stepDebugPayload,
+            );
+            executionTrace.add(doneTrace);
             inFlightStepDebug = null;
             await logTerminalHistory('Success', step + 1);
             _recordObservation(
@@ -1476,7 +1806,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
               'Task Stuck',
               'Agent could not complete the task after repeated failures.',
             );
-            executionTrace.add({
+            final stuckTrace = <String, dynamic>{
               'step': step + 1,
               'action': action,
               'params': safeActionParams,
@@ -1485,7 +1815,16 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
               'status': 'failed',
               if (stepDebugPayload != null) 'debug': stepDebugPayload,
               'timestamp': DateTime.now().toIso8601String(),
-            });
+            };
+            await visual.handleStepOutcome(
+              step + 1,
+              stuckTrace,
+              isUiAction: _isUiScreenAction(action),
+              isFailure: true,
+              isNonSensitiveHitl: false,
+              debugPayload: stepDebugPayload,
+            );
+            executionTrace.add(stuckTrace);
             inFlightStepDebug = null;
             await logTerminalHistory('Failed', step + 1);
             if (!isSandboxMode && memoryObservations.isNotEmpty) {
@@ -1506,7 +1845,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
 
           final recovery = await _recoveryEngine.diagnose(action, screenContent);
           _report('Recovering: ${recovery.description}');
-          executionTrace.add({
+          final failedTrace = <String, dynamic>{
             'step': step + 1,
             'action': action,
             'params': safeActionParams,
@@ -1515,7 +1854,16 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
             'status': 'failed',
             if (stepDebugPayload != null) 'debug': stepDebugPayload,
             'timestamp': DateTime.now().toIso8601String(),
-          });
+          };
+          await visual.handleStepOutcome(
+            step + 1,
+            failedTrace,
+            isUiAction: _isUiScreenAction(action),
+            isFailure: true,
+            isNonSensitiveHitl: false,
+            debugPayload: stepDebugPayload,
+          );
+          executionTrace.add(failedTrace);
           inFlightStepDebug = null;
 
           if (recovery.action == 'wait') {
@@ -1564,7 +1912,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
         }
 
         results.add('Step ${step + 1}: $safeActionResult ($safeActionReasoning)');
-        executionTrace.add({
+        final stepTrace = <String, dynamic>{
           'step': step + 1,
           'action': action,
           'params': safeActionParams,
@@ -1573,7 +1921,16 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
           'status': success ? 'success' : 'failed',
           if (stepDebugPayload != null) 'debug': stepDebugPayload,
           'timestamp': DateTime.now().toIso8601String(),
-        });
+        };
+        await visual.handleStepOutcome(
+          step + 1,
+          stepTrace,
+          isUiAction: _isUiScreenAction(action),
+          isFailure: !success,
+          isNonSensitiveHitl: false,
+          debugPayload: stepDebugPayload,
+        );
+        executionTrace.add(stepTrace);
         inFlightStepDebug = null;
         _recordObservation(
           memoryObservations,
@@ -1680,6 +2037,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
           ));
         }
       }
+      visual.dispose();
     }
   }
 
@@ -1692,49 +2050,11 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
     required List<ResolvedRecipeStep> expandedRecipeSteps,
     required int recipeStepIndex,
   }) {
-    if (expandedRecipeSteps.isEmpty) return '';
-
-    final checklist = StringBuffer();
-    for (int i = 0; i < expandedRecipeSteps.length; i++) {
-      final s = expandedRecipeSteps[i];
-      final marker = i < recipeStepIndex
-          ? '[DONE]'
-          : (i == recipeStepIndex ? '[CURRENT]' : '[PENDING]');
-      checklist.writeln('  $marker ${i + 1}. ${s.applyParameters(s.step.instruction)}');
-    }
-
-    if (recipeStepIndex >= expandedRecipeSteps.length) {
-      return '''
-ACTIVE SKILL RECIPE "${activeRecipe.name}" COMPLETE:
-All ${expandedRecipeSteps.length} planned steps have already been executed:
-$checklist
-COMPLETION RULES:
-- Inspect EXECUTED ACTIONS SO FAR and CURRENT SCREEN TEXT DUMP.
-- If the requested action (such as sending a message or toggling a setting) has already succeeded on screen, DO NOT click Send, Submit, Voice, or Mic buttons again.
-- Immediately return {"action": "done", "is_complete": true, "reasoning": "All recipe steps completed."} (and include "final_response" if extracting screen information).
-''';
-    }
-
-    final resolvedStep = expandedRecipeSteps[recipeStepIndex];
-    final currentRecipeStep = resolvedStep.step;
-    final instruction = resolvedStep.applyParameters(currentRecipeStep.instruction);
-    final subSkillNote = resolvedStep.isFromSubSkill
-        ? ' (from referenced skill "${resolvedStep.sourceSkillName}")'
-        : '';
-    final isLastStep = recipeStepIndex == expandedRecipeSteps.length - 1;
-    final hintLine = currentRecipeStep.expectedElementHint != null
-        ? 'HINT ELEMENT: "${resolvedStep.applyParameters(currentRecipeStep.expectedElementHint!)}"\n'
-        : '';
-    final actionLine = currentRecipeStep.actionTypeHint != null
-        ? 'SUGGESTED ACTION TYPE: ${currentRecipeStep.actionTypeHint}\n'
-        : '';
-
-    return '''
-ACTIVE SKILL RECIPE: "${activeRecipe.name}"$subSkillNote
-RECIPE CHECKLIST:
-$checklist${isLastStep ? 'FINAL ' : ''}RECIPE TARGET STEP (${recipeStepIndex + 1}/${expandedRecipeSteps.length}): $instruction
-$hintLine${actionLine}Focus on accomplishing Step ${recipeStepIndex + 1}. If the screen shows the overall task was already completed by an earlier step (e.g. message already sent), return action="done" with is_complete=true instead of repeating clicks.${isLastStep ? ' This is the FINAL step: once accomplished, set is_complete=true or finish immediately without clicking Send/Voice/Mic again.' : ''}
-''';
+    return TaskPromptBuilder.buildRecipeDirective(
+      activeRecipe: activeRecipe,
+      expandedRecipeSteps: expandedRecipeSteps,
+      recipeStepIndex: recipeStepIndex,
+    );
   }
 
   /// Prevents repeating an outgoing Send/Voice/Mic click after all planned steps
@@ -2252,6 +2572,16 @@ $prompt''';
     final isRunning = await _screenService.isServiceRunning();
     _hasAccessibility = isRunning;
 
+    await SnapshotSettingsService().init();
+    final visual = _RunVisualTracker(
+      runId: 'routine_${DateTime.now().microsecondsSinceEpoch}',
+      captureMode: SnapshotSettingsService().captureMode,
+      isSandboxMode: false,
+      hasAccessibility: _hasAccessibility,
+      screenService: _screenService,
+      snapshotService: TaskSnapshotService(),
+    );
+
     final List<String> results = [];
     final List<dynamic> executionTrace = [];
     final List<Map<String, dynamic>> memoryObservations = [];
@@ -2309,6 +2639,9 @@ $prompt''';
         inFlightStepDebug?['llm_duration_ms'] ??= partialMs;
         activeLlmStopwatch = null;
       }
+      if (status == 'Failed' || status == 'Timeout') {
+        await visual.flushOnTerminalFailure();
+      }
       if (executionTrace.isNotEmpty && executionTrace.first is Map) {
         final summary = executionTrace.first as Map<String, dynamic>;
         summary['run_duration_ms'] = activeRunStopwatch.elapsedMilliseconds;
@@ -2320,6 +2653,7 @@ $prompt''';
         totalTokens,
         stepsTaken,
         executionTrace.isNotEmpty ? executionTrace : results,
+        runId: visual.runId,
       );
     }
 
@@ -2540,8 +2874,13 @@ $prompt''';
         return 'Routine cancelled.';
       }
 
-      // Read screen using shared compression setting
-      final screenContent = await _readScreenForTask(effectiveGoal);
+      // Read screen + pre-action snapshot metadata using shared compression setting
+      final screenContent = await _readScreenWithVisual(
+        effectiveGoal,
+        visual: visual,
+        stepNumber: step + 1,
+        sensitiveValues: sensitiveValues,
+      );
       if (screenContent == null || _cancelled) {
         return 'Routine cancelled.';
       }
@@ -2602,7 +2941,7 @@ $prompt''';
             llmDurationMs: evalResult.durationMs,
           ));
           results.add('Success criteria verified by evaluator.');
-          executionTrace.add({
+          final evalTrace = <String, dynamic>{
             'step': step + 1,
             'action': 'evaluator_check',
             'intent': 'Evaluate screen against success criteria',
@@ -2624,7 +2963,15 @@ $prompt''';
                 'llm_duration_ms': evalResult.durationMs,
               },
             'timestamp': DateTime.now().toIso8601String(),
-          });
+          };
+          await visual.handleStepOutcome(
+            step + 1,
+            evalTrace,
+            isUiAction: false,
+            isFailure: false,
+            isNonSensitiveHitl: false,
+          );
+          executionTrace.add(evalTrace);
           await _notificationService.showTaskCompleteNotification(
             'Routine Complete',
             'Routine "${routine.name}" finished successfully.',
@@ -2819,11 +3166,20 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
           success: false,
           llmDurationMs: stepLlmDurationMs > 0 ? stepLlmDurationMs : null,
         ));
-        executionTrace.add({
+        final llmErrTrace = <String, dynamic>{
           'info': 'Step ${step + 1} LLM error: $e',
           if (inFlightStepDebug != null) 'debug': inFlightStepDebug,
           'timestamp': DateTime.now().toIso8601String(),
-        });
+        };
+        await visual.handleStepOutcome(
+          step + 1,
+          llmErrTrace,
+          isUiAction: false,
+          isFailure: true,
+          isNonSensitiveHitl: false,
+          debugPayload: inFlightStepDebug,
+        );
+        executionTrace.add(llmErrTrace);
         inFlightStepDebug = null;
         consecutiveFailures++;
         continue;
@@ -2894,17 +3250,28 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
             success: false,
             llmDurationMs: stepLlmDurationMs > 0 ? stepLlmDurationMs : null,
           ));
-          executionTrace.add({
+          final parseErrDebug = _aiService.enableVerbosePromptTrace
+              ? {
+                  'prompt': _capTraceText(prompt, maxChars: 12000),
+                  'raw_response': _capTraceText(response, maxChars: 8000),
+                  'tokens': stepTokens,
+                  'llm_duration_ms': stepLlmDurationMs,
+                }
+              : null;
+          final parseErrTrace = <String, dynamic>{
             'info': 'Step ${step + 1} JSON parse failed after retry: $e',
-            if (_aiService.enableVerbosePromptTrace)
-              'debug': {
-                'prompt': _capTraceText(prompt, maxChars: 12000),
-                'raw_response': _capTraceText(response, maxChars: 8000),
-                'tokens': stepTokens,
-                'llm_duration_ms': stepLlmDurationMs,
-              },
+            if (parseErrDebug != null) 'debug': parseErrDebug,
             'timestamp': DateTime.now().toIso8601String(),
-          });
+          };
+          await visual.handleStepOutcome(
+            step + 1,
+            parseErrTrace,
+            isUiAction: false,
+            isFailure: true,
+            isNonSensitiveHitl: false,
+            debugPayload: parseErrDebug,
+          );
+          executionTrace.add(parseErrTrace);
           inFlightStepDebug = null;
           consecutiveFailures++;
           continue;
@@ -2990,7 +3357,7 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
         executedActionHistory.add(
           'Step ${step + 1}: ${_formatActionDescription(action, safeParams)} -> $safeResult',
         );
-        executionTrace.add({
+        final notifyTrace = <String, dynamic>{
           'step': step + 1,
           'action': action,
           'params': safeParams,
@@ -2999,7 +3366,16 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
           'status': notifyOutcome.success ? 'success' : 'failed',
           if (stepDebugPayload != null) 'debug': stepDebugPayload,
           'timestamp': DateTime.now().toIso8601String(),
-        });
+        };
+        await visual.handleStepOutcome(
+          step + 1,
+          notifyTrace,
+          isUiAction: false,
+          isFailure: !notifyOutcome.success,
+          isNonSensitiveHitl: true,
+          debugPayload: stepDebugPayload,
+        );
+        executionTrace.add(notifyTrace);
         inFlightStepDebug = null;
         _recordObservation(
           memoryObservations,
@@ -3044,6 +3420,31 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
       }
 
       if (action == SkillActionTypes.askHuman) {
+        final isSensitiveAsk = params['sensitive'] == true;
+        final askTrace = <String, dynamic>{
+          'step': step + 1,
+          'action': action,
+          'params': _redactParams(params, sensitiveValues),
+          'reasoning': _redactSensitiveText(reasoning, sensitiveValues),
+          if (stepDebugPayload != null) 'debug': stepDebugPayload,
+          'timestamp': DateTime.now().toIso8601String(),
+        };
+        if (isSensitiveAsk) {
+          visual.discardStep(
+            step + 1,
+            clearRunBuffer: true,
+            debugPayload: stepDebugPayload,
+          );
+        } else {
+          await visual.handleStepOutcome(
+            step + 1,
+            askTrace,
+            isUiAction: false,
+            isFailure: false,
+            isNonSensitiveHitl: true,
+            debugPayload: stepDebugPayload,
+          );
+        }
         final askOutcome = await _handleAskHumanAction(
           params: params,
           reasoning: reasoning,
@@ -3076,24 +3477,22 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
         executedActionHistory.add(
           'Step ${step + 1}: ${_formatActionDescription(action, safeParams)} -> $safeResult',
         );
-        executionTrace.add({
-          'step': step + 1,
-          'action': action,
-          'params': safeParams,
-          'reasoning': safeReasoning,
-          'result': safeResult,
-          'status': askOutcome.cancelled
-              ? 'cancelled'
-              : (askOutcome.timedOut
-                    ? 'timeout'
-                    : (askOutcome.success ? 'success' : 'failed')),
-          if (askOutcome.response.channel != null)
-            'hitl_channel': askOutcome.response.channel,
-          if (askOutcome.response.waitDurationMs != null)
-            'hitl_wait_ms': askOutcome.response.waitDurationMs,
-          if (stepDebugPayload != null) 'debug': stepDebugPayload,
-          'timestamp': DateTime.now().toIso8601String(),
-        });
+        askTrace['params'] = safeParams;
+        askTrace['reasoning'] = safeReasoning;
+        askTrace['result'] = safeResult;
+        askTrace['status'] = askOutcome.cancelled
+            ? 'cancelled'
+            : (askOutcome.timedOut
+                  ? 'timeout'
+                  : (askOutcome.success ? 'success' : 'failed'));
+        if (askOutcome.response.channel != null) {
+          askTrace['hitl_channel'] = askOutcome.response.channel;
+        }
+        if (askOutcome.response.waitDurationMs != null) {
+          askTrace['hitl_wait_ms'] = askOutcome.response.waitDurationMs;
+        }
+        askTrace['timestamp'] = DateTime.now().toIso8601String();
+        executionTrace.add(askTrace);
         inFlightStepDebug = null;
         _recordObservation(
           memoryObservations,
@@ -3164,7 +3563,7 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
         executedActionHistory.add(
           'Step ${step + 1}: ${_formatActionDescription(action, safeParams)} -> $safeResult',
         );
-        executionTrace.add({
+        final toolTrace = <String, dynamic>{
           'step': step + 1,
           'action': action,
           'params': safeParams,
@@ -3173,7 +3572,16 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
           'status': toolResult.success ? 'success' : 'failed',
           if (stepDebugPayload != null) 'debug': stepDebugPayload,
           'timestamp': DateTime.now().toIso8601String(),
-        });
+        };
+        await visual.handleStepOutcome(
+          step + 1,
+          toolTrace,
+          isUiAction: false,
+          isFailure: !toolResult.success,
+          isNonSensitiveHitl: false,
+          debugPayload: stepDebugPayload,
+        );
+        executionTrace.add(toolTrace);
         inFlightStepDebug = null;
         _recordObservation(
           memoryObservations,
@@ -3247,7 +3655,7 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
           llmDurationMs: stepLlmDurationMs > 0 ? stepLlmDurationMs : null,
         ));
         results.add('Routine completed.');
-        executionTrace.add({
+        final doneTrace = <String, dynamic>{
           'step': step + 1,
           'action': 'done',
           'intent': safeDoneReasoning.isNotEmpty
@@ -3260,7 +3668,16 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
           'status': 'success',
           if (stepDebugPayload != null) 'debug': stepDebugPayload,
           'timestamp': DateTime.now().toIso8601String(),
-        });
+        };
+        await visual.handleStepOutcome(
+          step + 1,
+          doneTrace,
+          isUiAction: false,
+          isFailure: false,
+          isNonSensitiveHitl: false,
+          debugPayload: stepDebugPayload,
+        );
+        executionTrace.add(doneTrace);
         inFlightStepDebug = null;
         _recordObservation(
           memoryObservations,
@@ -3316,6 +3733,7 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
           'info': blockedResult,
           'timestamp': DateTime.now().toIso8601String(),
         });
+        visual.discardStep(step + 1, debugPayload: stepDebugPayload);
         consecutiveFailures = 3;
         lastFailedAction = action;
         lastAction = action;
@@ -3362,6 +3780,7 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
             approved = legacyApproved == true;
           }
           if (!approved) {
+            visual.discardStep(step + 1, debugPayload: stepDebugPayload);
             results.add('Action rejected by user during supervised checkpoint.');
             executionTrace.add({
               'step': step + 1,
@@ -3395,7 +3814,12 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
       final safeExecReasoning =
           _redactSensitiveText(reasoning, sensitiveValues);
       _report('Action (${step + 1}/$maxSteps): $action $safeExecParams');
-      final success = await _executeActionCommand(action, params);
+      final success = await _executeActionCommand(
+        action,
+        params,
+        stepNumber: step + 1,
+        visual: visual,
+      );
       final rawActionDesc = _formatActionDescription(action, params);
       final actionDesc =
           _redactSensitiveText(rawActionDesc, sensitiveValues);
@@ -3415,7 +3839,7 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
         '$actionDesc -> ${success ? "success" : "failed"}',
       );
 
-      executionTrace.add({
+      final actionTrace = <String, dynamic>{
         'step': step + 1,
         'action': action,
         'params': safeExecParams,
@@ -3424,7 +3848,16 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
         'status': success ? 'success' : 'failed',
         if (stepDebugPayload != null) 'debug': stepDebugPayload,
         'timestamp': DateTime.now().toIso8601String(),
-      });
+      };
+      await visual.handleStepOutcome(
+        step + 1,
+        actionTrace,
+        isUiAction: _isUiScreenAction(action),
+        isFailure: !success,
+        isNonSensitiveHitl: false,
+        debugPayload: stepDebugPayload,
+      );
+      executionTrace.add(actionTrace);
       inFlightStepDebug = null;
       _recordObservation(
         memoryObservations,
@@ -3606,6 +4039,7 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
           ));
         }
       }
+      visual.dispose();
     }
   }
 
@@ -3780,6 +4214,37 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
           ? _screenService.getCompressedScreenDescription(goalQuery)
           : _screenService.getScreenDescription(),
     );
+  }
+
+  /// Reads screen text for an active loop step and captures optional visual snapshot metadata.
+  Future<String?> _readScreenWithVisual(
+    String goalQuery, {
+    required _RunVisualTracker visual,
+    required int stepNumber,
+    required List<String> sensitiveValues,
+  }) async {
+    if (!_hasAccessibility) {
+      return 'Accessibility Screen Control is currently disabled. UI tapping/screen reading is unavailable; use NATIVE DEVICE, FILE SYSTEM & HARDWARE TOOLS directly or report if UI control is strictly required.';
+    }
+    if (!visual.captureActive) {
+      return await _readScreenForTask(goalQuery);
+    }
+    final snapshot = await _raceWithCancel(
+      _screenService.captureScreenSnapshot(
+        compressed: _aiService.useScreenCompression,
+        taskGoal: goalQuery,
+      ),
+    );
+    if (snapshot == null || _cancelled) {
+      return null;
+    }
+    await visual.captureAfterScreenRead(
+      stepNumber: stepNumber,
+      snapshot: snapshot,
+      sensitiveValues: sensitiveValues,
+      verboseTraceEnabled: _aiService.enableVerbosePromptTrace,
+    );
+    return snapshot.formattedText;
   }
 
   Future<bool> _wakeAndDismissKeyguardIfNeeded({
@@ -4083,21 +4548,104 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
     }
   }
 
-  Future<bool> _executeActionCommand(
+  /// Executes `click_text`, `click_at`, or `type_text`, recording bounds when capture is active.
+  Future<bool> _executeTrackedUiAction(
     String action,
-    Map<String, dynamic> params,
-  ) async {
+    Map<String, dynamic> params, {
+    required int stepNumber,
+    required _RunVisualTracker visual,
+  }) async {
     switch (action) {
       case 'click_text':
+        final text = params['text'] as String? ?? '';
+        if (!visual.captureActive) {
+          return await _screenService.clickByText(text);
+        }
+        final res = await _screenService.clickByTextDetailed(text);
+        visual.recordActionBounds(
+          stepNumber,
+          targetBounds: res.targetBounds,
+          clickedBounds: res.clickedBounds,
+          tapPoint: (res.tapX != null && res.tapY != null)
+              ? [res.tapX!, res.tapY!]
+              : null,
+        );
+        return res.success;
+
+      case 'click_at':
+        final x = (params['x'] as num?)?.toDouble() ?? 0;
+        final y = (params['y'] as num?)?.toDouble() ?? 0;
+        if (visual.captureActive) {
+          visual.recordActionBounds(
+            stepNumber,
+            tapPoint: [x, y],
+          );
+        }
+        return await _screenService.clickAt(x, y);
+
+      case 'type_text':
+        final text = params['text'] as String? ?? '';
+        final hint = params['field_hint'] as String?;
+        if (!visual.captureActive) {
+          return await _screenService.typeText(text, fieldHint: hint);
+        }
+        final res = await _screenService.typeTextDetailed(text, fieldHint: hint);
+        visual.recordActionBounds(
+          stepNumber,
+          targetBounds: res.targetBounds,
+          clickedBounds: res.clickedBounds,
+          tapPoint: (res.tapX != null && res.tapY != null)
+              ? [res.tapX!, res.tapY!]
+              : null,
+        );
+        return res.success;
+
+      default:
+        return false;
+    }
+  }
+
+  Future<bool> _executeActionCommand(
+    String action,
+    Map<String, dynamic> params, {
+    int? stepNumber,
+    _RunVisualTracker? visual,
+  }) async {
+    switch (action) {
+      case 'click_text':
+        if (stepNumber != null && visual != null) {
+          return await _executeTrackedUiAction(
+            action,
+            params,
+            stepNumber: stepNumber,
+            visual: visual,
+          );
+        }
         final text = params['text'] as String? ?? '';
         return await _screenService.clickByText(text);
 
       case 'click_at':
+        if (stepNumber != null && visual != null) {
+          return await _executeTrackedUiAction(
+            action,
+            params,
+            stepNumber: stepNumber,
+            visual: visual,
+          );
+        }
         final x = (params['x'] as num?)?.toDouble() ?? 0;
         final y = (params['y'] as num?)?.toDouble() ?? 0;
         return await _screenService.clickAt(x, y);
 
       case 'type_text':
+        if (stepNumber != null && visual != null) {
+          return await _executeTrackedUiAction(
+            action,
+            params,
+            stepNumber: stepNumber,
+            visual: visual,
+          );
+        }
         final text = params['text'] as String? ?? '';
         final hint = params['field_hint'] as String?;
         return await _screenService.typeText(text, fieldHint: hint);

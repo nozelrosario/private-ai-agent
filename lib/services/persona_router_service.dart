@@ -151,6 +151,74 @@ class PersonaRouterService {
     );
   }
 
+  /// Zero-HTTP deterministic persona routing for offline regression checks.
+  ///
+  /// Explicitly bypasses live persona pinning and LLM routing, allowing candidate
+  /// swaps via [personasOverride] and [skillsOverride].
+  PersonaRoutingDecision resolveOfflineHeuristic(
+    String userInput, {
+    List<AgentPersona>? personasOverride,
+    List<CustomSkill>? skillsOverride,
+    List<AutonomousRoutine>? routinesOverride,
+  }) {
+    final trimmed = userInput.trim();
+    final livePersonas = personasOverride ?? _personaService.getAllPersonas();
+    final fallbackPersona = (personasOverride != null && personasOverride.isNotEmpty)
+        ? personasOverride.firstWhere(
+            (p) => p.isDefault,
+            orElse: () => personasOverride.first,
+          )
+        : _personaService.getDefaultFallbackPersona();
+    final enabledSkills = skillsOverride ??
+        _skillService.getAllSkills(
+          includeDisabled: false,
+          includeDrafts: false,
+        );
+    final routines = routinesOverride ?? _routineService.getAllRoutines();
+
+    if (livePersonas.isEmpty) {
+      return PersonaRoutingDecision(
+        persona: fallbackPersona,
+        wasAutoSelected: false,
+        rationale: 'Default fallback persona',
+        effectiveQuery: trimmed,
+      );
+    }
+
+    final explicit = extractExplicitPersona(trimmed, livePersonas);
+    if (explicit != null) {
+      return PersonaRoutingDecision(
+        persona: explicit.persona,
+        wasAutoSelected: false,
+        confidence: 1.0,
+        rationale: 'Explicitly specified "${explicit.persona.name}"',
+        intentType: _heuristicIntentType(explicit.cleanedQuery),
+        effectiveQuery:
+            explicit.cleanedQuery.isEmpty ? trimmed : explicit.cleanedQuery,
+      );
+    }
+
+    if (_isTrivialGreeting(trimmed)) {
+      return PersonaRoutingDecision(
+        persona: fallbackPersona,
+        wasAutoSelected: true,
+        confidence: 0.95,
+        rationale: 'General conversation greeting',
+        intentType: EcosystemIntentType.chat,
+        effectiveQuery: trimmed,
+        isTrivialChat: true,
+      );
+    }
+
+    return _heuristicFallback(
+      trimmed,
+      livePersonas: livePersonas,
+      fallbackPersona: fallbackPersona,
+      enabledSkills: enabledSkills,
+      routines: routines,
+    );
+  }
+
   /// Extracts an explicit persona prefix or phrase if present.
   static ({AgentPersona persona, String cleanedQuery})? extractExplicitPersona(
     String input,

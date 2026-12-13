@@ -22,7 +22,10 @@ import '../config/flavor_config.dart';
 import '../services/hitl_settings_service.dart';
 import '../services/device_tools_service.dart';
 import '../services/hardware_settings_service.dart';
+import '../services/snapshot_settings_service.dart';
+import '../services/task_snapshot_service.dart';
 import '../widgets/compact_hub_ui.dart';
+import '../widgets/installed_app_picker_dialog.dart';
 
 class SettingsScreen extends StatefulWidget {
   final AiService aiService;
@@ -64,6 +67,12 @@ class _SettingsScreenState extends State<SettingsScreen>
   bool _useScreenCompression = true;
   bool _useSystemPrompt = true;
   bool _enableVerbosePromptTrace = false;
+  SnapshotCaptureMode _snapshotCaptureMode =
+      SnapshotSettingsService.defaultCaptureMode;
+  int _snapshotRetentionDays = SnapshotSettingsService.defaultRetentionDays;
+  int _snapshotMaxMb = SnapshotSettingsService.defaultMaxMb;
+  List<String> _snapshotExcludedPackages = const [];
+  int _snapshotDiskBytes = 0;
   bool _floatingIconEnabled = false;
   bool _isOverlayPermissionGranted = false;
   bool _backgroundServiceEnabled = true;
@@ -128,6 +137,23 @@ class _SettingsScreenState extends State<SettingsScreen>
     _useScreenCompression = widget.aiService.useScreenCompression;
     _useSystemPrompt = widget.aiService.useSystemPrompt;
     _enableVerbosePromptTrace = widget.aiService.enableVerbosePromptTrace;
+
+    final snapshotSettings = SnapshotSettingsService();
+    _snapshotCaptureMode = snapshotSettings.captureMode;
+    _snapshotRetentionDays = snapshotSettings.retentionDays;
+    _snapshotMaxMb = snapshotSettings.maxMb;
+    _snapshotExcludedPackages = snapshotSettings.excludedPackages;
+    TaskSnapshotService().diskChangedNotifier.addListener(_onSnapshotDiskChanged);
+    snapshotSettings.init().then((_) {
+      if (!mounted) return;
+      setState(() {
+        _snapshotCaptureMode = snapshotSettings.captureMode;
+        _snapshotRetentionDays = snapshotSettings.retentionDays;
+        _snapshotMaxMb = snapshotSettings.maxMb;
+        _snapshotExcludedPackages = snapshotSettings.excludedPackages;
+      });
+      _refreshSnapshotUsage();
+    });
 
     // Auto-save listeners
     _apiKeyController.addListener(_autoSave);
@@ -202,6 +228,9 @@ class _SettingsScreenState extends State<SettingsScreen>
 
   @override
   void dispose() {
+    TaskSnapshotService()
+        .diskChangedNotifier
+        .removeListener(_onSnapshotDiskChanged);
     WidgetsBinding.instance.removeObserver(this);
     _personaService.activePersonaNotifier.removeListener(_onActivePersonaChanged);
     _apiKeyController.removeListener(_autoSave);
@@ -1409,6 +1438,9 @@ class _SettingsScreenState extends State<SettingsScreen>
             ],
           ),
 
+          // Visual Step Snapshots Card
+          _buildVisualSnapshotsCard(isDark),
+
           // 9. About & Updates Card
           _buildAboutSummaryCard(isDark),
             ],
@@ -2485,6 +2517,260 @@ class _SettingsScreenState extends State<SettingsScreen>
               AboutProjectLinks.repositoryUrl,
             );
           },
+        ),
+      ],
+    );
+  }
+
+  void _onSnapshotDiskChanged() {
+    _refreshSnapshotUsage();
+  }
+
+  Future<void> _refreshSnapshotUsage() async {
+    try {
+      final bytes = await TaskSnapshotService().getDiskUsageBytes();
+      if (!mounted) return;
+      setState(() => _snapshotDiskBytes = bytes);
+    } catch (_) {
+      // Ignore missing platform directory providers in widget tests.
+    }
+  }
+
+  Future<void> _saveSnapshotSettings({
+    SnapshotCaptureMode? captureMode,
+    int? retentionDays,
+    int? maxMb,
+    List<String>? excludedPackages,
+    bool pruneOnShrink = false,
+  }) async {
+    final prevRetention = _snapshotRetentionDays;
+    final prevMaxMb = _snapshotMaxMb;
+    await SnapshotSettingsService().saveSettings(
+      captureMode: captureMode ?? _snapshotCaptureMode,
+      retentionDays: retentionDays ?? _snapshotRetentionDays,
+      maxMb: maxMb ?? _snapshotMaxMb,
+      excludedPackages: excludedPackages ?? _snapshotExcludedPackages,
+    );
+    if (!mounted) return;
+    final settings = SnapshotSettingsService();
+    setState(() {
+      _snapshotCaptureMode = settings.captureMode;
+      _snapshotRetentionDays = settings.retentionDays;
+      _snapshotMaxMb = settings.maxMb;
+      _snapshotExcludedPackages = settings.excludedPackages;
+    });
+    if (pruneOnShrink ||
+        settings.retentionDays < prevRetention ||
+        settings.maxMb < prevMaxMb) {
+      await TaskSnapshotService().pruneByPolicy(
+        retentionDays: settings.retentionDays,
+        maxMb: settings.maxMb,
+      );
+    }
+    await _refreshSnapshotUsage();
+  }
+
+  Future<void> _pickSnapshotExcludedApps() async {
+    final picked = await InstalledAppPickerDialog.show(
+      context,
+      initialSelectedPackages: _snapshotExcludedPackages,
+      title: 'Exclude Apps from Snapshots',
+      manualHint: 'Package ID to exclude (e.g. com.android.banking)',
+    );
+    if (!mounted || picked == null) return;
+    await _saveSnapshotSettings(excludedPackages: picked);
+  }
+
+  Future<void> _confirmClearSnapshots() async {
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('Clear Visual Snapshots'),
+        content: const Text(
+          'Delete all saved step thumbnails from cache? Your task history logs and agent_workspace captures will not be affected.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, true),
+            child: const Text('Clear', style: TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+    await TaskSnapshotService().clearAll();
+    await _refreshSnapshotUsage();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Visual step snapshots cleared.')),
+    );
+  }
+
+  static String _formatSnapshotBytes(int bytes) {
+    if (bytes <= 0) return '0 KB';
+    if (bytes < 1024 * 1024) {
+      final kb = (bytes / 1024).ceil();
+      return '$kb KB';
+    }
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  Widget _buildVisualSnapshotsCard(bool isDark) {
+    final modeCaption = switch (_snapshotCaptureMode) {
+      SnapshotCaptureMode.off =>
+        'Off (Default): Zero thumbnail captures, bounds calls, buffers, or cache writes.',
+      SnapshotCaptureMode.failuresAndHitl =>
+        'Fail & HITL: Buffers up to 3 compressed frames and saves only on failures or non-sensitive HITL prompts.',
+      SnapshotCaptureMode.everyStep =>
+        'Every Step: Saves every non-sensitive UI step thumbnail (subject to password & excluded-app filters).',
+    };
+
+    return _buildSettingsCard(
+      icon: Icons.photo_camera_back_outlined,
+      title: 'Visual Step Snapshots',
+      subtitle:
+          'Opt-in pre-action thumbnails & tap bounds stored in cache (never agent_workspace)',
+      isDark: isDark,
+      children: [
+        SizedBox(
+          width: double.infinity,
+          child: SegmentedButton<SnapshotCaptureMode>(
+            showSelectedIcon: false,
+            style: ButtonStyle(
+              visualDensity: VisualDensity.compact,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            segments: const [
+              ButtonSegment(
+                value: SnapshotCaptureMode.off,
+                label: Text('Off', style: TextStyle(fontSize: 11.5)),
+              ),
+              ButtonSegment(
+                value: SnapshotCaptureMode.failuresAndHitl,
+                label: Text('Fail & HITL', style: TextStyle(fontSize: 11.5)),
+              ),
+              ButtonSegment(
+                value: SnapshotCaptureMode.everyStep,
+                label: Text('Every Step', style: TextStyle(fontSize: 11.5)),
+              ),
+            ],
+            selected: {_snapshotCaptureMode},
+            onSelectionChanged: (next) async {
+              final chosen = next.first;
+              if (chosen == SnapshotCaptureMode.off) {
+                TaskSnapshotService().discardAllBuffers();
+              }
+              await _saveSnapshotSettings(captureMode: chosen);
+            },
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          modeCaption,
+          style: TextStyle(
+            fontSize: 11.5,
+            color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.7),
+          ),
+        ),
+        const SizedBox(height: 12),
+        CompactStepperField(
+          label: 'Snapshot Retention',
+          value: _snapshotRetentionDays,
+          min: SnapshotSettingsService.minRetentionDays,
+          max: SnapshotSettingsService.maxRetentionDays,
+          step: 1,
+          longStep: 7,
+          suffix: 'd',
+          onChanged: (val) => _saveSnapshotSettings(
+            retentionDays: val,
+            pruneOnShrink: true,
+          ),
+        ),
+        const SizedBox(height: 8),
+        CompactStepperField(
+          label: 'Max Snapshot Cache',
+          value: _snapshotMaxMb,
+          min: SnapshotSettingsService.minMaxMb,
+          max: SnapshotSettingsService.maxMaxMb,
+          step: 10,
+          longStep: 50,
+          suffix: 'MB',
+          onChanged: (val) => _saveSnapshotSettings(
+            maxMb: val,
+            pruneOnShrink: true,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                'Excluded Apps (${_snapshotExcludedPackages.length})',
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            TextButton.icon(
+              icon: const Icon(Icons.apps_outlined, size: 16),
+              label: const Text('Choose Apps'),
+              onPressed: _pickSnapshotExcludedApps,
+            ),
+          ],
+        ),
+        if (_snapshotExcludedPackages.isEmpty)
+          Text(
+            'No excluded packages configured. Password fields and PrivateAgent screens are always skipped.',
+            style: TextStyle(
+              fontSize: 11.5,
+              color: Theme.of(context)
+                  .colorScheme
+                  .onSurface
+                  .withValues(alpha: 0.65),
+            ),
+          )
+        else
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: _snapshotExcludedPackages
+                .map(
+                  (pkg) => InputChip(
+                    label: Text(pkg, style: const TextStyle(fontSize: 11.5)),
+                    onDeleted: () {
+                      final updated = List<String>.from(_snapshotExcludedPackages)
+                        ..remove(pkg);
+                      _saveSnapshotSettings(excludedPackages: updated);
+                    },
+                  ),
+                )
+                .toList(),
+          ),
+        const SizedBox(height: 12),
+        const Divider(height: 1),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                'Cache Used: ${_formatSnapshotBytes(_snapshotDiskBytes)} / $_snapshotMaxMb MB',
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.delete_sweep_outlined, size: 16),
+              label: const Text('Clear Snapshots'),
+              onPressed: _confirmClearSnapshots,
+            ),
+          ],
         ),
       ],
     );

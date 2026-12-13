@@ -1,10 +1,19 @@
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
+import '../models/agent_persona.dart';
+import '../models/custom_skill.dart';
+import '../models/golden_test.dart';
+import '../services/custom_skill_service.dart';
+import '../services/golden_test_service.dart';
 import '../services/in_app_hitl_service.dart';
+import '../services/persona_service.dart';
 import '../services/task_history_logger.dart';
 import '../services/task_queue_service.dart';
+import '../services/task_snapshot_service.dart';
 
 class TaskHistoryScreen extends StatefulWidget {
   final int initialTabIndex;
@@ -43,7 +52,9 @@ class _TaskHistoryScreenState extends State<TaskHistoryScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Clear Task History'),
-        content: const Text('Are you sure you want to delete all task history?'),
+        content: const Text(
+          'Are you sure you want to delete all task history and saved visual snapshots?',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -59,6 +70,7 @@ class _TaskHistoryScreenState extends State<TaskHistoryScreen> {
 
     if (confirm == true) {
       await TaskHistoryLogger.clearHistory();
+      await TaskSnapshotService().clearAll();
       _loadHistory();
     }
   }
@@ -789,7 +801,8 @@ class _TaskHistoryScreenState extends State<TaskHistoryScreen> {
                             ],
                           ),
                           const SizedBox(height: 10),
-                          ...((task['trace'] as List<dynamic>?) ?? []).map((t) => _buildTraceItem(context, t)),
+                          ...((task['trace'] as List<dynamic>?) ?? [])
+                              .map((t) => _buildTraceItem(context, t, task: task)),
                         ],
                       ),
                     ),
@@ -803,7 +816,11 @@ class _TaskHistoryScreenState extends State<TaskHistoryScreen> {
     );
   }
 
-  Widget _buildTraceItem(BuildContext context, dynamic item) {
+  Widget _buildTraceItem(
+    BuildContext context,
+    dynamic item, {
+    Map<String, dynamic>? task,
+  }) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     if (item is Map<String, dynamic> && item.containsKey('step')) {
@@ -814,6 +831,11 @@ class _TaskHistoryScreenState extends State<TaskHistoryScreen> {
       final result = (item['result'] ?? '') as String;
       final status = (item['status'] ?? 'success') as String;
       final isSuccess = status == 'success' || status == 'approved';
+      final hasVisualMetadata = (item['snapshot_path'] is String &&
+              (item['snapshot_path'] as String).isNotEmpty) ||
+          item['target_bounds'] != null ||
+          item['clicked_bounds'] != null ||
+          item['tap_point'] != null;
 
       final Color statusColor = isSuccess ? Colors.green : Colors.red;
       final IconData actionIcon = _getActionIcon(action);
@@ -956,6 +978,32 @@ class _TaskHistoryScreenState extends State<TaskHistoryScreen> {
                       fontWeight: FontWeight.w600,
                       color: statusColor,
                     ),
+                  ),
+                ),
+              ],
+              if (hasVisualMetadata) ...[
+                const SizedBox(height: 8),
+                StepSnapshotPreview(traceItem: item),
+              ],
+              if (task != null) ...[
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton.icon(
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    icon: const Icon(Icons.bookmark_add_outlined, size: 14),
+                    label: const Text(
+                      'Save Step as Golden Case',
+                      style: TextStyle(fontSize: 11),
+                    ),
+                    onPressed: () => _openSaveGoldenCaseDialog(task, item),
                   ),
                 ),
               ],
@@ -1262,6 +1310,13 @@ class _TaskHistoryScreenState extends State<TaskHistoryScreen> {
             _buildDebugBlock(context, 'PROMPT SENT TO LLM', prompt),
           if (screenDump.isNotEmpty)
             _buildDebugBlock(context, 'SCREEN DUMP', screenDump),
+          if (debug['screen_dump_snapshot'] is List)
+            _buildDebugBlock(
+              context,
+              'BOUNDED SCREEN DUMP SNAPSHOT (${(debug['screen_dump_snapshot'] as List).length} NODES)',
+              const JsonEncoder.withIndent('  ')
+                  .convert(debug['screen_dump_snapshot']),
+            ),
           if (rawResponse.isNotEmpty)
             _buildDebugBlock(context, 'RAW LLM RESPONSE', rawResponse),
           Align(
@@ -1414,5 +1469,858 @@ class _TaskHistoryScreenState extends State<TaskHistoryScreen> {
         ],
       ),
     );
+  }
+
+  Future<void> _openSaveGoldenCaseDialog(
+    Map<String, dynamic> task,
+    Map<String, dynamic> stepItem,
+  ) async {
+    await CustomSkillService().init();
+    await PersonaService().init();
+    await GoldenTestService().init();
+    if (!mounted) return;
+
+    final skills = CustomSkillService().getAllSkills(includeDrafts: true);
+    final personas = PersonaService().getAllPersonas(includeDrafts: true);
+
+    String? detectedSkillId;
+    String? detectedPersonaId;
+    final debugMap = stepItem['debug'] is Map
+        ? Map<String, dynamic>.from(stepItem['debug'] as Map)
+        : const <String, dynamic>{};
+    detectedSkillId ??= debugMap['matched_skill_id']?.toString();
+    detectedPersonaId ??= debugMap['persona_id']?.toString();
+
+    final traceList = task['trace'] is List ? task['trace'] as List : const [];
+    for (final entry in traceList) {
+      if (entry is! Map) continue;
+      detectedSkillId ??= entry['matched_skill_id']?.toString();
+      detectedPersonaId ??= entry['persona_id']?.toString();
+    }
+
+    GoldenTargetType targetType = detectedSkillId != null
+        ? GoldenTargetType.skill
+        : GoldenTargetType.persona;
+
+    String? initialSkillTarget = detectedSkillId;
+    if (initialSkillTarget != null &&
+        skills.every((s) => (s.draftOfSkillId ?? s.id) != initialSkillTarget)) {
+      initialSkillTarget = null;
+    }
+    initialSkillTarget ??= skills.isNotEmpty
+        ? (skills.first.draftOfSkillId ?? skills.first.id)
+        : null;
+
+    String? initialPersonaTarget = detectedPersonaId;
+    if (initialPersonaTarget != null &&
+        personas.every(
+            (p) => (p.draftOfPersonaId ?? p.id) != initialPersonaTarget)) {
+      initialPersonaTarget = null;
+    }
+    initialPersonaTarget ??= personas.isNotEmpty
+        ? (personas.first.draftOfPersonaId ?? personas.first.id)
+        : null;
+
+    if (initialSkillTarget == null && initialPersonaTarget == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('No skills or personas available to attach a test case.'),
+        ),
+      );
+      return;
+    }
+    if (initialSkillTarget == null) {
+      targetType = GoldenTargetType.persona;
+    }
+
+    final rawNodes = debugMap['screen_dump_snapshot'] is List
+        ? GoldenTestCase.sanitizeScreenNodes(
+            debugMap['screen_dump_snapshot'] as List,
+          )
+        : const <Map<String, dynamic>>[];
+    final hasCapturedNodes = rawNodes.isNotEmpty;
+
+    final stepNumVal = (stepItem['step'] as num?)?.toInt();
+    final stepAction = (stepItem['action'] ?? '').toString();
+    final stepPkg = (stepItem['screen_package'] ?? '').toString();
+    final goalStr = (task['goal'] ?? '').toString();
+
+    final priorHistory = <Map<String, dynamic>>[];
+    String? prevActionResult;
+    if (stepNumVal != null) {
+      for (final entry in traceList) {
+        if (entry is! Map) continue;
+        final n = (entry['step'] as num?)?.toInt();
+        if (n == null || n >= stepNumVal) continue;
+        priorHistory.add({
+          'step': n,
+          'action': entry['action']?.toString() ?? '',
+          'status': entry['status']?.toString() ?? '',
+        });
+        prevActionResult = entry['result']?.toString();
+      }
+    }
+
+    final initialParamsMap = <String, String>{};
+    if (stepItem['params'] is Map) {
+      (stepItem['params'] as Map).forEach((k, v) {
+        if (v != null && v.toString().isNotEmpty) {
+          initialParamsMap[k.toString()] = v.toString();
+        }
+      });
+    }
+
+    final nameController = TextEditingController(
+      text: 'Step ${stepNumVal ?? ''} · ${stepAction.isNotEmpty ? stepAction : 'Case'}',
+    );
+    final promptController = TextEditingController(text: goalStr);
+    final pkgController = TextEditingController(text: stepPkg);
+    final actionController = TextEditingController(text: stepAction);
+    final paramsController = TextEditingController(
+      text: initialParamsMap.isNotEmpty
+          ? const JsonEncoder.withIndent('  ').convert(initialParamsMap)
+          : '{}',
+    );
+    final nodesController = TextEditingController(
+      text: hasCapturedNodes
+          ? const JsonEncoder.withIndent('  ').convert(rawNodes)
+          : '[]',
+    );
+
+    String? selectedTargetId = targetType == GoldenTargetType.skill
+        ? initialSkillTarget
+        : initialPersonaTarget;
+    String? formError;
+
+    // Deduplicate canonical target IDs for dropdowns
+    final skillTargets = <String, CustomSkill>{};
+    for (final s in skills) {
+      final canonical = s.draftOfSkillId ?? s.id;
+      skillTargets.putIfAbsent(canonical, () => s);
+    }
+    final personaTargets = <String, AgentPersona>{};
+    for (final p in personas) {
+      final canonical = p.draftOfPersonaId ?? p.id;
+      personaTargets.putIfAbsent(canonical, () => p);
+    }
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (dialogCtx, setModalState) => AlertDialog(
+          title: const Text('Save Step as Golden Case'),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (!hasCapturedNodes)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: Colors.amber.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: Colors.amber.withValues(alpha: 0.4),
+                        ),
+                      ),
+                      child: const Text(
+                        'Verbose prompt tracing was off or no bounded node dump was saved for this step. You can paste/edit mock screen nodes manually below.',
+                        style: TextStyle(fontSize: 11),
+                      ),
+                    ),
+                  SegmentedButton<GoldenTargetType>(
+                    segments: const [
+                      ButtonSegment(
+                        value: GoldenTargetType.skill,
+                        label: Text('Skill'),
+                      ),
+                      ButtonSegment(
+                        value: GoldenTargetType.persona,
+                        label: Text('Persona'),
+                      ),
+                    ],
+                    selected: {targetType},
+                    onSelectionChanged: (next) {
+                      setModalState(() {
+                        targetType = next.first;
+                        selectedTargetId = targetType == GoldenTargetType.skill
+                            ? (initialSkillTarget ??
+                                (skillTargets.isNotEmpty
+                                    ? skillTargets.keys.first
+                                    : null))
+                            : (initialPersonaTarget ??
+                                (personaTargets.isNotEmpty
+                                    ? personaTargets.keys.first
+                                    : null));
+                      });
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                  if (targetType == GoldenTargetType.skill &&
+                      skillTargets.isNotEmpty)
+                    DropdownButtonFormField<String>(
+                      initialValue: skillTargets.containsKey(selectedTargetId)
+                          ? selectedTargetId
+                          : skillTargets.keys.first,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Target Skill',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      items: skillTargets.entries
+                          .map((e) => DropdownMenuItem(
+                                value: e.key,
+                                child: Text(e.value.name),
+                              ))
+                          .toList(),
+                      onChanged: (val) =>
+                          setModalState(() => selectedTargetId = val),
+                    )
+                  else if (personaTargets.isNotEmpty)
+                    DropdownButtonFormField<String>(
+                      initialValue: personaTargets.containsKey(selectedTargetId)
+                          ? selectedTargetId
+                          : personaTargets.keys.first,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Target Persona',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      items: personaTargets.entries
+                          .map((e) => DropdownMenuItem(
+                                value: e.key,
+                                child: Text(e.value.name),
+                              ))
+                          .toList(),
+                      onChanged: (val) =>
+                          setModalState(() => selectedTargetId = val),
+                    ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: nameController,
+                    decoration: const InputDecoration(
+                      labelText: 'Case Name',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: promptController,
+                    maxLines: 2,
+                    decoration: const InputDecoration(
+                      labelText: 'User Prompt / Goal',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: pkgController,
+                    decoration: const InputDecoration(
+                      labelText: 'Mock Screen Package',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: actionController,
+                    decoration: const InputDecoration(
+                      labelText: 'Expected Action (e.g., click_text, done)',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: paramsController,
+                    maxLines: 3,
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 11,
+                    ),
+                    decoration: const InputDecoration(
+                      labelText: 'Expected Params Contains (JSON object)',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: nodesController,
+                    maxLines: 5,
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 11,
+                    ),
+                    decoration: const InputDecoration(
+                      labelText: 'Mock Screen Nodes (JSON array)',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  if (formError != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      formError!,
+                      style: const TextStyle(color: Colors.red, fontSize: 11),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogCtx),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final tid = selectedTargetId?.trim() ?? '';
+                if (tid.isEmpty) {
+                  setModalState(() => formError = 'Select a target.');
+                  return;
+                }
+                List<Map<String, dynamic>> parsedNodes = const [];
+                try {
+                  final decoded = jsonDecode(nodesController.text.trim());
+                  if (decoded is! List) {
+                    setModalState(
+                      () => formError = 'Mock Screen Nodes must be a JSON array.',
+                    );
+                    return;
+                  }
+                  parsedNodes = GoldenTestCase.sanitizeScreenNodes(decoded);
+                } catch (_) {
+                  setModalState(
+                    () => formError = 'Invalid JSON in Mock Screen Nodes.',
+                  );
+                  return;
+                }
+
+                final parsedExpectedParams = <String, String>{};
+                try {
+                  final rawParams = paramsController.text.trim();
+                  if (rawParams.isNotEmpty) {
+                    final decoded = jsonDecode(rawParams);
+                    if (decoded is! Map) {
+                      setModalState(
+                        () => formError = 'Expected Params must be a JSON object.',
+                      );
+                      return;
+                    }
+                    decoded.forEach((k, v) {
+                      if (v != null && v.toString().isNotEmpty) {
+                        parsedExpectedParams[k.toString()] = v.toString();
+                      }
+                    });
+                  }
+                } catch (_) {
+                  setModalState(
+                    () => formError = 'Invalid JSON in Expected Params.',
+                  );
+                  return;
+                }
+
+                final testCase = GoldenTestCase(
+                  id: 'golden_${DateTime.now().microsecondsSinceEpoch}',
+                  targetType: targetType,
+                  targetId: tid,
+                  name: nameController.text.trim().isEmpty
+                      ? 'Captured Step Case'
+                      : nameController.text.trim(),
+                  userPrompt: promptController.text.trim(),
+                  mockScreenPackage: pkgController.text.trim(),
+                  mockScreenNodes: parsedNodes,
+                  priorActionHistory:
+                      priorHistory.isNotEmpty ? priorHistory : null,
+                  previousActionResult: prevActionResult,
+                  expectedSkillId:
+                      targetType == GoldenTargetType.skill ? tid : null,
+                  expectedParamsContains: parsedExpectedParams,
+                  expectedAction: actionController.text.trim().isNotEmpty
+                      ? actionController.text.trim()
+                      : null,
+                  createdAt: DateTime.now(),
+                );
+                await GoldenTestService().saveCase(testCase);
+                if (!dialogCtx.mounted) return;
+                Navigator.pop(dialogCtx);
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text('Saved golden test case "${testCase.name}".'),
+                  ),
+                );
+              },
+              child: const Text('Save Case'),
+            ),
+          ],
+        ),
+      ),
+    );
+    nameController.dispose();
+    promptController.dispose();
+    pkgController.dispose();
+    actionController.dispose();
+    paramsController.dispose();
+    nodesController.dispose();
+  }
+}
+
+/// Interactive step thumbnail preview with toggleable vector bounds overlay and tap-to-zoom.
+class StepSnapshotPreview extends StatefulWidget {
+  final Map<String, dynamic> traceItem;
+
+  const StepSnapshotPreview({
+    super.key,
+    required this.traceItem,
+  });
+
+  @override
+  State<StepSnapshotPreview> createState() => _StepSnapshotPreviewState();
+}
+
+class _StepSnapshotPreviewState extends State<StepSnapshotPreview> {
+  bool _showOverlay = true;
+  late Future<File?> _fileFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _fileFuture = TaskSnapshotService().resolveSnapshotFile(
+      widget.traceItem['snapshot_path'] as String?,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant StepSnapshotPreview oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.traceItem['snapshot_path'] !=
+        widget.traceItem['snapshot_path']) {
+      _fileFuture = TaskSnapshotService().resolveSnapshotFile(
+        widget.traceItem['snapshot_path'] as String?,
+      );
+    }
+  }
+
+  Size? _parseScreenSize() {
+    final raw = widget.traceItem['screen_size'];
+    if (raw is List && raw.length >= 2) {
+      final w = (raw[0] as num?)?.toDouble() ?? 0;
+      final h = (raw[1] as num?)?.toDouble() ?? 0;
+      if (w > 0 && h > 0) return Size(w, h);
+    }
+    return null;
+  }
+
+  List<double>? _parseRectList(dynamic raw) {
+    if (raw is List && raw.length == 4) {
+      return raw.map((e) => (e as num?)?.toDouble() ?? 0.0).toList();
+    }
+    return null;
+  }
+
+  Offset? _parseTapPoint(dynamic raw) {
+    if (raw is List && raw.length >= 2) {
+      final x = (raw[0] as num?)?.toDouble();
+      final y = (raw[1] as num?)?.toDouble();
+      if (x != null && y != null) return Offset(x, y);
+    }
+    return null;
+  }
+
+  void _openZoomDialog(File file) {
+    final screenSize = _parseScreenSize();
+    final targetBounds = _parseRectList(widget.traceItem['target_bounds']);
+    final clickedBounds = _parseRectList(widget.traceItem['clicked_bounds']);
+    final tapPoint = _parseTapPoint(widget.traceItem['tap_point']);
+    bool zoomOverlay = _showOverlay;
+
+    showDialog<void>(
+      context: context,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (dialogCtx, setZoomState) => Dialog(
+          insetPadding: const EdgeInsets.all(14),
+          backgroundColor: const Color(0xFF0B1120),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        widget.traceItem['screen_package']?.toString() ??
+                            'Step ${widget.traceItem['step'] ?? ''} Snapshot',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: () =>
+                          setZoomState(() => zoomOverlay = !zoomOverlay),
+                      icon: Icon(
+                        zoomOverlay ? Icons.layers : Icons.layers_clear,
+                        size: 15,
+                        color: Colors.white,
+                      ),
+                      label: Text(
+                        zoomOverlay ? 'Overlay On' : 'Overlay Off',
+                        style: const TextStyle(color: Colors.white, fontSize: 11),
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close, color: Colors.white),
+                      onPressed: () => Navigator.pop(dialogCtx),
+                    ),
+                  ],
+                ),
+              ),
+              Flexible(
+                child: AspectRatio(
+                  aspectRatio: screenSize != null
+                      ? screenSize.width / screenSize.height
+                      : 9 / 16,
+                  child: InteractiveViewer(
+                    minScale: 1.0,
+                    maxScale: 5.0,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Image.file(file, fit: BoxFit.contain),
+                        if (zoomOverlay && screenSize != null)
+                          CustomPaint(
+                            painter: SnapshotBoundsOverlayPainter(
+                              sourceScreenSize: screenSize,
+                              targetBounds: targetBounds,
+                              clickedBounds: clickedBounds,
+                              tapPoint: tapPoint,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final screenPkg = widget.traceItem['screen_package']?.toString();
+    final snapshotPath = widget.traceItem['snapshot_path'] as String?;
+    final screenSize = _parseScreenSize();
+    final targetBounds = _parseRectList(widget.traceItem['target_bounds']);
+    final clickedBounds = _parseRectList(widget.traceItem['clicked_bounds']);
+    final tapPoint = _parseTapPoint(widget.traceItem['tap_point']);
+
+    return FutureBuilder<File?>(
+      future: _fileFuture,
+      builder: (context, snapshot) {
+        final file = snapshot.data;
+        final hasFile = file != null && file.existsSync();
+        final isMissing = snapshotPath != null &&
+            snapshotPath.isNotEmpty &&
+            snapshot.connectionState == ConnectionState.done &&
+            !hasFile;
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                if (screenPkg != null && screenPkg.isNotEmpty)
+                  Expanded(
+                    child: Text(
+                      screenPkg,
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontFamily: 'monospace',
+                        color: Theme.of(context)
+                            .colorScheme
+                            .onSurface
+                            .withValues(alpha: 0.65),
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  )
+                else
+                  const Spacer(),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  icon: Icon(
+                    _showOverlay ? Icons.layers : Icons.layers_clear,
+                    size: 13,
+                  ),
+                  label: Text(
+                    _showOverlay ? 'Overlay On' : 'Overlay Off',
+                    style: const TextStyle(fontSize: 10.5),
+                  ),
+                  onPressed: () => setState(() => _showOverlay = !_showOverlay),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            if (hasFile)
+              GestureDetector(
+                onTap: () => _openZoomDialog(file),
+                child: Container(
+                  height: 170,
+                  width: double.infinity,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0F172A),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: Theme.of(context)
+                          .colorScheme
+                          .onSurface
+                          .withValues(alpha: 0.12),
+                    ),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Image.file(file, fit: BoxFit.contain),
+                      if (_showOverlay && screenSize != null)
+                        CustomPaint(
+                          painter: SnapshotBoundsOverlayPainter(
+                            sourceScreenSize: screenSize,
+                            targetBounds: targetBounds,
+                            clickedBounds: clickedBounds,
+                            tapPoint: tapPoint,
+                          ),
+                        ),
+                      Positioned(
+                        right: 6,
+                        bottom: 6,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black54,
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.zoom_in, size: 12, color: Colors.white),
+                              SizedBox(width: 3),
+                              Text(
+                                'Zoom',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 9.5,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            else if (isMissing)
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: Theme.of(context)
+                      .colorScheme
+                      .onSurface
+                      .withValues(alpha: 0.05),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: Theme.of(context)
+                        .colorScheme
+                        .onSurface
+                        .withValues(alpha: 0.12),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.hide_image_outlined,
+                      size: 14,
+                      color: Theme.of(context)
+                          .colorScheme
+                          .onSurface
+                          .withValues(alpha: 0.55),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      'Snapshot removed/expired',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontStyle: FontStyle.italic,
+                        color: Theme.of(context)
+                            .colorScheme
+                            .onSurface
+                            .withValues(alpha: 0.65),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// Vector overlay painter aligning matched node rects and tap points under [BoxFit.contain].
+class SnapshotBoundsOverlayPainter extends CustomPainter {
+  final Size sourceScreenSize;
+  final List<double>? targetBounds;
+  final List<double>? clickedBounds;
+  final Offset? tapPoint;
+
+  const SnapshotBoundsOverlayPainter({
+    required this.sourceScreenSize,
+    this.targetBounds,
+    this.clickedBounds,
+    this.tapPoint,
+  });
+
+  /// Computes rendered sub-rectangle for [sourceSize] inside [containerSize] with [BoxFit.contain].
+  static Rect computeContainRect(Size containerSize, Size sourceSize) {
+    if (containerSize.isEmpty || sourceSize.isEmpty) return Rect.zero;
+    final fitted = applyBoxFit(BoxFit.contain, sourceSize, containerSize);
+    return Alignment.center.inscribe(fitted.destination, Offset.zero & containerSize);
+  }
+
+  /// Clamps physical screen bounds `[l, t, r, b]` and maps into [dstRect] coordinates.
+  static Rect? mapBoundsToDst(
+    List<double>? bounds,
+    Size sourceSize,
+    Rect dstRect,
+  ) {
+    if (bounds == null ||
+        bounds.length != 4 ||
+        sourceSize.isEmpty ||
+        dstRect.isEmpty) {
+      return null;
+    }
+    final l = bounds[0].clamp(0.0, sourceSize.width);
+    final t = bounds[1].clamp(0.0, sourceSize.height);
+    final r = bounds[2].clamp(0.0, sourceSize.width);
+    final b = bounds[3].clamp(0.0, sourceSize.height);
+    final left = math.min(l, r);
+    final right = math.max(l, r);
+    final top = math.min(t, b);
+    final bottom = math.max(t, b);
+    final scaleX = dstRect.width / sourceSize.width;
+    final scaleY = dstRect.height / sourceSize.height;
+    return Rect.fromLTRB(
+      dstRect.left + left * scaleX,
+      dstRect.top + top * scaleY,
+      dstRect.left + right * scaleX,
+      dstRect.top + bottom * scaleY,
+    );
+  }
+
+  /// Clamps a physical coordinate [point] into [sourceSize] and maps into [dstRect].
+  static Offset? mapPointToDst(
+    Offset? point,
+    Size sourceSize,
+    Rect dstRect,
+  ) {
+    if (point == null || sourceSize.isEmpty || dstRect.isEmpty) return null;
+    final cx = point.dx.clamp(0.0, sourceSize.width);
+    final cy = point.dy.clamp(0.0, sourceSize.height);
+    return Offset(
+      dstRect.left + cx * (dstRect.width / sourceSize.width),
+      dstRect.top + cy * (dstRect.height / sourceSize.height),
+    );
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final dst = computeContainRect(size, sourceScreenSize);
+    if (dst.isEmpty) return;
+
+    final mappedClicked = mapBoundsToDst(clickedBounds, sourceScreenSize, dst);
+    final mappedTarget = mapBoundsToDst(targetBounds, sourceScreenSize, dst);
+
+    if (mappedClicked != null && mappedClicked != mappedTarget) {
+      final clickedPaint = Paint()
+        ..color = Colors.cyanAccent
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.0;
+      canvas.drawRect(mappedClicked, clickedPaint);
+    }
+
+    if (mappedTarget != null) {
+      final fillPaint = Paint()
+        ..color = Colors.amber.withValues(alpha: 0.14)
+        ..style = PaintingStyle.fill;
+      final strokePaint = Paint()
+        ..color = Colors.amber.shade600
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.0;
+      canvas.drawRect(mappedTarget, fillPaint);
+      canvas.drawRect(mappedTarget, strokePaint);
+    }
+
+    final mappedTap = mapPointToDst(tapPoint, sourceScreenSize, dst);
+    if (mappedTap != null) {
+      final outerRing = Paint()
+        ..color = Colors.white
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3.0;
+      final innerRing = Paint()
+        ..color = Colors.redAccent
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.8;
+      canvas.drawCircle(mappedTap, 7, outerRing);
+      canvas.drawCircle(mappedTap, 7, innerRing);
+      canvas.drawLine(
+        Offset(mappedTap.dx - 11, mappedTap.dy),
+        Offset(mappedTap.dx + 11, mappedTap.dy),
+        innerRing,
+      );
+      canvas.drawLine(
+        Offset(mappedTap.dx, mappedTap.dy - 11),
+        Offset(mappedTap.dx, mappedTap.dy + 11),
+        innerRing,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant SnapshotBoundsOverlayPainter oldDelegate) {
+    return oldDelegate.sourceScreenSize != sourceScreenSize ||
+        oldDelegate.targetBounds != targetBounds ||
+        oldDelegate.clickedBounds != clickedBounds ||
+        oldDelegate.tapPoint != tapPoint;
   }
 }

@@ -1,19 +1,44 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
+import 'task_snapshot_service.dart';
 
 class TaskHistoryLogger {
+  static Future<Directory> Function()? _directoryProviderForTest;
+  static bool _skipSnapshotCleanupForTest = false;
+
+  @visibleForTesting
+  static void configureForTest({
+    Future<Directory> Function()? directoryProvider,
+    bool skipSnapshotCleanup = false,
+  }) {
+    _directoryProviderForTest = directoryProvider;
+    _skipSnapshotCleanupForTest = skipSnapshotCleanup;
+  }
+
   static Future<File> get _localFile async {
-    final directory = await getApplicationDocumentsDirectory();
+    final directory = _directoryProviderForTest != null
+        ? await _directoryProviderForTest!()
+        : await getApplicationDocumentsDirectory();
     return File('${directory.path}/task_history.jsonl');
   }
 
-  /// Appends a task execution record to the history file
-  static Future<void> logTask(String goal, String status, int totalTokens, int steps, List<dynamic> trace) async {
+  /// Appends a task execution record to the history file and prunes snapshot
+  /// folders for any evicted entries past the 100-entry limit.
+  static Future<void> logTask(
+    String goal,
+    String status,
+    int totalTokens,
+    int steps,
+    List<dynamic> trace, {
+    String? runId,
+  }) async {
     try {
       final file = await _localFile;
-      
+
       final data = {
+        if (runId != null && runId.isNotEmpty) "run_id": runId,
         "goal": goal.trim(),
         "status": status, // "Success", "Failed", "Cancelled"
         "total_tokens": totalTokens,
@@ -21,15 +46,32 @@ class TaskHistoryLogger {
         "trace": trace,
         "timestamp": DateTime.now().toIso8601String(),
       };
-      
+
       await file.writeAsString('${jsonEncode(data)}\n', mode: FileMode.append);
 
       // Keep task history bounded to the most recent 100 entries
       final allLines = await file.readAsLines();
       final nonEmpty = allLines.where((l) => l.trim().isNotEmpty).toList();
       if (nonEmpty.length > 100) {
-        final trimmed = nonEmpty.sublist(nonEmpty.length - 100);
+        final cutIndex = nonEmpty.length - 100;
+        final evicted = nonEmpty.sublist(0, cutIndex);
+        final trimmed = nonEmpty.sublist(cutIndex);
         await file.writeAsString('${trimmed.join('\n')}\n');
+
+        if (!_skipSnapshotCleanupForTest) {
+          final evictedRunIds = <String>[];
+          for (final line in evicted) {
+            try {
+              final decoded = jsonDecode(line);
+              if (decoded is Map && decoded['run_id'] != null) {
+                evictedRunIds.add(decoded['run_id'].toString());
+              }
+            } catch (_) {}
+          }
+          if (evictedRunIds.isNotEmpty) {
+            await TaskSnapshotService().deleteRuns(evictedRunIds);
+          }
+        }
       }
     } catch (e) {
       print('Failed to write task history: $e');
@@ -60,7 +102,7 @@ class TaskHistoryLogger {
     }
   }
 
-  /// Clears the task history file
+  /// Clears the task history file and associated committed step snapshots.
   static Future<void> clearHistory() async {
     try {
       final file = await _localFile;
@@ -69,6 +111,9 @@ class TaskHistoryLogger {
       }
     } catch (e) {
       print('Failed to clear task history: $e');
+    }
+    if (!_skipSnapshotCleanupForTest) {
+      await TaskSnapshotService().clearAll();
     }
   }
 

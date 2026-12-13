@@ -5,7 +5,6 @@ import '../models/agent_persona.dart';
 import '../models/autonomous_routine.dart';
 import '../models/custom_skill.dart';
 import '../models/routine_trigger.dart';
-import '../services/app_launcher_service.dart';
 import '../services/custom_skill_service.dart';
 import '../services/persona_service.dart';
 import '../services/routine_scheduler_service.dart';
@@ -14,6 +13,7 @@ import '../services/screen_automation_service.dart';
 import '../services/trigger_registry.dart';
 import '../utils/json_helpers.dart';
 import '../widgets/compact_hub_ui.dart';
+import '../widgets/installed_app_picker_dialog.dart';
 
 class RoutineEditorScreen extends StatefulWidget {
   final AutonomousRoutine? routineToEdit;
@@ -1722,135 +1722,19 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen>
     String configKey, {
     VoidCallback? onMutated,
   }) async {
-    final palette = HubPalette.of(context);
-    final current = JsonHelpers.asStringList(trigger.config[configKey]).toSet();
-    final apps = await AppLauncherService().getInstalledApps();
-    if (!mounted) return;
-
-    final customCtrl = TextEditingController();
-    var search = '';
-    final selected = Set<String>.from(current);
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) {
-          final filtered = apps.where((app) {
-            if (search.trim().isEmpty) return true;
-            final q = search.toLowerCase();
-            return app.name.toLowerCase().contains(q) ||
-                app.packageName.toLowerCase().contains(q);
-          }).toList();
-
-          return AlertDialog(
-            title: const Text('Select Target Apps'),
-            content: SizedBox(
-              width: 460,
-              height: 380,
-              child: Column(
-                children: [
-                  TextField(
-                    decoration: palette.inputDecoration(
-                      prefixIcon: const Icon(Icons.search_rounded, size: 18),
-                      hintText: 'Search installed apps...',
-                    ),
-                    onChanged: (v) => setDialogState(() => search = v),
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: customCtrl,
-                          decoration: palette.inputDecoration(
-                            hintText: 'Or enter package (e.g. com.whatsapp)',
-                          ),
-                        ),
-                      ),
-                      IconButton(
-                        icon: Icon(Icons.add_circle_outline,
-                            color: palette.accentFg),
-                        onPressed: () {
-                          final pkg = customCtrl.text.trim();
-                          if (pkg.isNotEmpty) {
-                            setDialogState(() {
-                              selected.add(pkg);
-                              customCtrl.clear();
-                            });
-                          }
-                        },
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Expanded(
-                    child: filtered.isEmpty
-                        ? Center(
-                            child: Text(
-                              'No installed apps found. You can add package IDs manually above.',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                  fontSize: 12, color: palette.textSecondary),
-                            ),
-                          )
-                        : ListView.builder(
-                            itemCount: filtered.length,
-                            itemBuilder: (_, i) {
-                              final app = filtered[i];
-                              final checked =
-                                  selected.contains(app.packageName);
-                              return CheckboxListTile(
-                                dense: true,
-                                value: checked,
-                                title: Text(app.name,
-                                    style: const TextStyle(fontSize: 13)),
-                                subtitle: Text(app.packageName,
-                                    style: const TextStyle(fontSize: 11)),
-                                onChanged: (v) {
-                                  setDialogState(() {
-                                    if (v == true) {
-                                      selected.add(app.packageName);
-                                    } else {
-                                      selected.remove(app.packageName);
-                                    }
-                                  });
-                                },
-                              );
-                            },
-                          ),
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                style: FilledButton.styleFrom(
-                  backgroundColor: palette.filledPrimaryBg,
-                  foregroundColor: palette.filledPrimaryFg,
-                ),
-                onPressed: () => Navigator.pop(ctx, true),
-                child: Text('Apply (${selected.length})'),
-              ),
-            ],
-          );
-        },
-      ),
+    final current = JsonHelpers.asStringList(trigger.config[configKey]);
+    final picked = await InstalledAppPickerDialog.show(
+      context,
+      initialSelectedPackages: current,
     );
-    customCtrl.dispose();
-
-    if (confirmed == true) {
-      _updateTriggerConfig(
-        index,
-        trigger,
-        configKey,
-        selected.toList()..sort(),
-        onMutated: onMutated,
-      );
-    }
+    if (!mounted || picked == null) return;
+    _updateTriggerConfig(
+      index,
+      trigger,
+      configKey,
+      picked,
+      onMutated: onMutated,
+    );
   }
 
   void _showAddTriggerSheet() {

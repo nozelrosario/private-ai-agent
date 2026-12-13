@@ -5,6 +5,8 @@ import 'package:path_provider/path_provider.dart';
 import '../models/agent_persona.dart';
 import '../models/autonomous_routine.dart';
 import '../models/custom_skill.dart';
+import '../models/golden_test.dart';
+import 'golden_test_service.dart';
 import 'hardware_settings_service.dart';
 
 class ResolvedRecipeStep {
@@ -335,6 +337,16 @@ class CustomSkillService {
     }
     _skills.removeWhere((s) => s.id == id || s.draftOfSkillId == id);
     await _saveAll();
+    if (!_skipDiskIoForTest || GoldenTestService().isConfiguredForTest) {
+      final shouldCascade =
+          target == null || !target.isDraft || target.draftOfSkillId == null;
+      if (shouldCascade) {
+        await GoldenTestService().deleteCasesForTarget(
+          GoldenTargetType.skill,
+          id,
+        );
+      }
+    }
     skillsChangedNotifier.value++;
   }
 
@@ -543,9 +555,25 @@ class CustomSkillService {
   }
 
   Future<void> resetToDefaults() async {
+    final defaultList = _getDefaultTemplates();
+    final defaultIds = defaultList.map((s) => s.id).toSet();
+    final removedCustomIds = _skills
+        .where((s) =>
+            !defaultIds.contains(s.id) &&
+            (!s.isDraft || s.draftOfSkillId == null))
+        .map((s) => s.id)
+        .toList();
     await HardwareSettingsService().clearDismissedBuiltinSkills();
-    _skills = _getDefaultTemplates();
+    _skills = defaultList;
     await _saveAll();
+    if (!_skipDiskIoForTest || GoldenTestService().isConfiguredForTest) {
+      for (final oldId in removedCustomIds) {
+        await GoldenTestService().deleteCasesForTarget(
+          GoldenTargetType.skill,
+          oldId,
+        );
+      }
+    }
     await HardwareSettingsService().setSyncedBuiltinCatalogVersion(
       HardwareSettingsService.currentBuiltinCatalogVersion,
     );

@@ -1,8 +1,57 @@
-import 'package:flutter/services.dart';
 import 'dart:async';
 import 'dart:developer' as developer;
+import 'dart:typed_data';
+import 'package:flutter/services.dart';
 import '../config/flavor_config.dart';
+import 'task_prompt_builder.dart';
 import 'trigger_registry.dart';
+
+/// Structured accessibility snapshot returned from a single screen-read pass.
+class ScreenSnapshot {
+  final List<Map<String, dynamic>> nodes;
+  final String? packageName;
+  final List<String> visiblePackages;
+  final bool hasVisiblePasswordField;
+  final String formattedText;
+
+  const ScreenSnapshot({
+    required this.nodes,
+    this.packageName,
+    this.visiblePackages = const [],
+    this.hasVisiblePasswordField = false,
+    required this.formattedText,
+  });
+}
+
+/// Downscaled JPEG thumbnail bytes plus pre-downscale physical screen pixels.
+class ThumbnailCapture {
+  final Uint8List bytes;
+  final int screenWidth;
+  final int screenHeight;
+
+  const ThumbnailCapture({
+    required this.bytes,
+    required this.screenWidth,
+    required this.screenHeight,
+  });
+}
+
+/// Detailed UI action result carrying optional matched/clicked bounds and tap point.
+class DetailedActionResult {
+  final bool success;
+  final List<int>? targetBounds;
+  final List<int>? clickedBounds;
+  final double? tapX;
+  final double? tapY;
+
+  const DetailedActionResult({
+    required this.success,
+    this.targetBounds,
+    this.clickedBounds,
+    this.tapX,
+    this.tapY,
+  });
+}
 
 /// Runtime application version and package identity resolved from Android.
 class AppVersionInfo {
@@ -100,11 +149,108 @@ class ScreenAutomationService {
   /// Note: Requires Android 11 (API 30) or higher.
   Future<String?> takeScreenshot() async {
     try {
-      final result = await _channel.invokeMethod<String>('takeScreenshot');
+      final result = await _channel
+          .invokeMethod<String>('takeScreenshot')
+          .timeout(const Duration(seconds: 4));
       return result;
     } catch (e) {
       return null;
     }
+  }
+
+  /// Captures a downscaled pre-action thumbnail JPEG with physical display
+  /// dimensions, returning `null` on OS cooldown, Android < 11, or `FLAG_SECURE`.
+  Future<ThumbnailCapture?> takeThumbnailScreenshot({
+    int maxWidthPx = 480,
+    int quality = 50,
+  }) async {
+    try {
+      final res = await _invoke<Map>('takeThumbnailScreenshot', {
+        'maxWidthPx': maxWidthPx,
+        'quality': quality,
+      });
+      if (res == null) return null;
+      final rawBytes = res['bytes'];
+      final Uint8List? bytes = rawBytes is Uint8List
+          ? rawBytes
+          : (rawBytes is List ? Uint8List.fromList(rawBytes.cast<int>()) : null);
+      final screenW = (res['screen_width'] as num?)?.toInt() ?? 0;
+      final screenH = (res['screen_height'] as num?)?.toInt() ?? 0;
+      if (bytes == null || bytes.isEmpty || screenW <= 0 || screenH <= 0) {
+        return null;
+      }
+      return ThumbnailCapture(
+        bytes: bytes,
+        screenWidth: screenW,
+        screenHeight: screenH,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Reads raw nodes, foreground/visible packages, password-field status, and
+  /// formatted LLM text in a single native IPC pass (with fallback to legacy
+  /// `dumpScreen` + `getCurrentPackage` for un-updated test mocks).
+  Future<ScreenSnapshot> captureScreenSnapshot({
+    required bool compressed,
+    String taskGoal = '',
+  }) async {
+    List<Map<String, dynamic>> nodes = const [];
+    String? packageName;
+    List<String> visiblePackages = const [];
+    bool hasVisiblePasswordField = false;
+
+    bool usedMetaChannel = false;
+    try {
+      final meta = await _channel.invokeMethod<Map>('dumpScreenWithMeta');
+      if (meta != null) {
+        usedMetaChannel = true;
+        final rawNodes = meta['nodes'];
+        if (rawNodes is List) {
+          nodes = rawNodes
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList();
+        }
+        packageName = meta['packageName']?.toString();
+        final rawVisible = meta['visiblePackages'];
+        if (rawVisible is List) {
+          visiblePackages = rawVisible
+              .map((e) => e.toString())
+              .where((s) => s.isNotEmpty)
+              .toList();
+        } else if (packageName != null && packageName.isNotEmpty) {
+          visiblePackages = [packageName];
+        }
+        hasVisiblePasswordField = meta['hasVisiblePasswordField'] == true;
+      }
+    } catch (_) {
+      usedMetaChannel = false;
+    }
+
+    if (!usedMetaChannel) {
+      nodes = await dumpScreen();
+      packageName = await getCurrentPackage();
+      if (packageName != null && packageName.isNotEmpty) {
+        visiblePackages = [packageName];
+      }
+    }
+
+    final formatted = ScreenFormatter.formatNodes(
+      nodes: nodes,
+      packageName: packageName,
+      task: taskGoal,
+      compressed: compressed,
+    );
+
+    return ScreenSnapshot(
+      nodes: nodes,
+      packageName: packageName,
+      visiblePackages: visiblePackages,
+      hasVisiblePasswordField: hasVisiblePasswordField,
+      formattedText: formatted,
+    );
   }
 
   /// Get a simplified text description of the current screen for the LLM
@@ -113,58 +259,8 @@ class ScreenAutomationService {
     if (nodes.isEmpty) {
       return 'Could not read screen. Make sure accessibility service is enabled.';
     }
-
-    final buffer = StringBuffer();
     final pkg = await getCurrentPackage();
-    if (pkg != null) {
-      buffer.writeln('Current app: $pkg');
-    }
-    buffer.writeln('Screen elements:');
-
-    int count = 0;
-    // Limit removed as requested by user. Kotlin now filters invisibles, so this is safe.
-
-    for (final node in nodes) {
-      final index = node['index'];
-      final text = node['text'] ?? '';
-      final desc = node['contentDescription'] ?? '';
-      final className = node['className'] ?? '';
-      final isClickable = node['isClickable'] == true;
-      final isEditable = node['isEditable'] == true;
-      final isScrollable = node['isScrollable'] == true;
-
-      String displayText = text.isNotEmpty ? text : desc;
-      if (displayText.isEmpty && !isClickable && !isEditable && !isScrollable) {
-        continue; // Skip empty non-interactive nodes
-      }
-
-      // Truncate very long text to save tokens
-      if (displayText.length > 200) {
-        displayText = '${displayText.substring(0, 200)}...';
-      }
-
-      final tags = <String>[];
-      if (isClickable) tags.add('clickable');
-      if (isEditable) tags.add('editable');
-      if (isScrollable) tags.add('scrollable');
-
-      final label = displayText.isNotEmpty ? '"$displayText"' : '(no text)';
-      final type = className.isNotEmpty ? '[$className]' : '';
-      final tagStr = tags.isNotEmpty ? '{${tags.join(", ")}}' : '';
-      
-      String boundsStr = '';
-      if (node['bounds'] != null) {
-        final b = node['bounds'];
-        final centerX = (b['left'] + b['right']) / 2;
-        final centerY = (b['top'] + b['bottom']) / 2;
-        boundsStr = ' bounds:[${b['left']},${b['top']},${b['right']},${b['bottom']}] center:(${centerX.round()},${centerY.round()})';
-      }
-
-      buffer.writeln('  [$index] $type $label $tagStr$boundsStr');
-      count++;
-    }
-
-    return buffer.toString();
+    return ScreenFormatter.formatDetailed(nodes: nodes, packageName: pkg);
   }
 
   /// Get a highly compressed text description of the screen for the LLM
@@ -173,94 +269,21 @@ class ScreenAutomationService {
     if (nodes.isEmpty) {
       return 'Could not read screen. Make sure accessibility service is enabled.';
     }
-
-    final buffer = StringBuffer();
     final pkg = await getCurrentPackage();
-    if (pkg != null) {
-      buffer.writeln('APP: $pkg');
-    }
-    
-    // Extract task keywords for highlighting
-    final stopWords = {'to', 'and', 'the', 'a', 'in', 'of', 'for', 'on', 'with', 'at', 'by', 'from', 'go', 'turn', 'open'};
-    final keywords = task.toLowerCase().replaceAll(RegExp(r'[^a-z0-9\s]'), '').split(RegExp(r'\s+')).where((w) => w.isNotEmpty && !stopWords.contains(w)).toList();
-
-    for (final node in nodes) {
-      final index = node['index'];
-      final text = node['text'] ?? '';
-      final desc = node['contentDescription'] ?? '';
-      final className = node['className'] ?? '';
-      final isClickable = node['isClickable'] == true;
-      final isEditable = node['isEditable'] == true;
-      final isScrollable = node['isScrollable'] == true;
-
-      String displayText = text.isNotEmpty ? text : desc;
-      final lowerText = displayText.toLowerCase();
-      
-      // Skip status bar items and internal controls
-      if (lowerText.contains('battery') || 
-          lowerText.contains('percent') ||
-          lowerText.contains('do not disturb') ||
-          lowerText.contains('three bars') ||
-          lowerText == '🛑 stop macro' ||
-          lowerText == 'stop macro' ||
-          RegExp(r'^\d{1,2}:\d{2}$').hasMatch(lowerText)) { // time
-        continue;
-      }
-
-      if (displayText.isEmpty && !isClickable && !isEditable && !isScrollable) {
-        continue; // Skip empty non-interactive nodes
-      }
-
-      // Truncate very long text to save tokens
-      if (displayText.length > 50) {
-        displayText = '${displayText.substring(0, 50)}...';
-      }
-
-      final tags = <String>[];
-      if (isClickable) tags.add('tap');
-      if (isEditable) tags.add('edit');
-      if (isScrollable) tags.add('scroll');
-
-      // Simplify type
-      String type = className.split('.').last;
-      if (type == 'TextView') type = 'text';
-      else if (type == 'Button') type = 'btn';
-      else if (type == 'Switch') type = 'toggle';
-      else if (type == 'ImageView') type = 'img';
-      else if (type == 'EditText') type = 'input';
-      else if (type == 'FrameLayout' || type == 'LinearLayout') type = 'view';
-      else type = type.toLowerCase();
-
-      final label = displayText.isNotEmpty ? '"$displayText"' : '';
-      final tagStr = tags.isNotEmpty ? '[${tags.join(",")}]' : '';
-      
-      // Highlight if matches task
-      bool isTarget = false;
-      if (displayText.isNotEmpty) {
-        for (var kw in keywords) {
-          if (lowerText.contains(kw)) {
-            isTarget = true;
-            break;
-          }
-        }
-      }
-      
-      final targetMark = isTarget ? '*' : '';
-
-      String boundsStr = '';
-      if (node['bounds'] != null) {
-        final b = node['bounds'];
-        final centerX = (b['left'] + b['right']) / 2;
-        final centerY = (b['top'] + b['bottom']) / 2;
-        boundsStr = ' center:(${centerX.round()},${centerY.round()})';
-      }
-
-      buffer.writeln('[$index]$targetMark $type $label $tagStr$boundsStr'.trim().replaceAll(RegExp(r'\s+'), ' '));
-    }
-
-    final screenString = buffer.toString();
+    final screenString = ScreenFormatter.formatCompressed(
+      nodes: nodes,
+      packageName: pkg,
+      task: task,
+    );
     developer.log('Screen Dump Extracted:\n$screenString', name: 'ScreenAutomation');
     return screenString;
+  }
+
+  static List<int>? _parseBounds(dynamic raw) {
+    if (raw is List && raw.length >= 4) {
+      return raw.take(4).map((e) => (e as num).round()).toList();
+    }
+    return null;
   }
 
   /// Click an element by its visible text
@@ -271,6 +294,27 @@ class ScreenAutomationService {
     } catch (e) {
       return false;
     }
+  }
+
+  /// Clicks an element by visible text and returns matched/clicked bounds and tap point.
+  Future<DetailedActionResult> clickByTextDetailed(String text) async {
+    try {
+      final res = await _channel.invokeMethod<Map>(
+        'clickByTextDetailed',
+        {'text': text},
+      );
+      if (res != null) {
+        return DetailedActionResult(
+          success: res['success'] == true,
+          targetBounds: _parseBounds(res['target_bounds']),
+          clickedBounds: _parseBounds(res['clicked_bounds']),
+          tapX: (res['tap_x'] as num?)?.toDouble(),
+          tapY: (res['tap_y'] as num?)?.toDouble(),
+        );
+      }
+    } catch (_) {}
+    final ok = await clickByText(text);
+    return DetailedActionResult(success: ok);
   }
 
   /// Click at specific screen coordinates
@@ -293,6 +337,30 @@ class ScreenAutomationService {
     } catch (e) {
       return false;
     }
+  }
+
+  /// Types text into an editable field and returns matched bounds and tap center.
+  Future<DetailedActionResult> typeTextDetailed(
+    String text, {
+    String? fieldHint,
+  }) async {
+    try {
+      final res = await _channel.invokeMethod<Map>(
+        'typeTextDetailed',
+        {'text': text, 'fieldHint': fieldHint},
+      );
+      if (res != null) {
+        return DetailedActionResult(
+          success: res['success'] == true,
+          targetBounds: _parseBounds(res['target_bounds']),
+          clickedBounds: _parseBounds(res['clicked_bounds']),
+          tapX: (res['tap_x'] as num?)?.toDouble(),
+          tapY: (res['tap_y'] as num?)?.toDouble(),
+        );
+      }
+    } catch (_) {}
+    final ok = await typeText(text, fieldHint: fieldHint);
+    return DetailedActionResult(success: ok);
   }
 
   /// Press the Enter/Search key on the keyboard
