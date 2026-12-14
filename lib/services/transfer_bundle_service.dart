@@ -2,9 +2,11 @@ import 'dart:convert';
 import '../models/agent_persona.dart';
 import '../models/autonomous_routine.dart';
 import '../models/custom_skill.dart';
+import '../models/mcp_server.dart';
 import '../models/persona_memory.dart';
 import '../models/transfer_bundle.dart';
 import 'custom_skill_service.dart';
+import 'mcp_server_service.dart';
 import 'persona_memory_service.dart';
 import 'persona_service.dart';
 import 'routine_scheduler_service.dart';
@@ -17,6 +19,7 @@ class TransferBundleService {
   final RoutineService _routineService;
   final RoutineSchedulerService? _schedulerService;
   final PersonaMemoryService _memoryService;
+  final McpServerService _mcpServers;
 
   TransferBundleService({
     CustomSkillService? skillService,
@@ -24,11 +27,13 @@ class TransferBundleService {
     RoutineService? routineService,
     RoutineSchedulerService? schedulerService,
     PersonaMemoryService? memoryService,
+    McpServerService? mcpServerService,
   })  : _skillService = skillService ?? CustomSkillService(),
         _personaService = personaService ?? PersonaService(),
         _routineService = routineService ?? RoutineService(),
         _schedulerService = schedulerService,
-        _memoryService = memoryService ?? PersonaMemoryService();
+        _memoryService = memoryService ?? PersonaMemoryService(),
+        _mcpServers = mcpServerService ?? McpServerService();
 
   /// Computes full export selection including linked Persona, Unlock Skill,
   /// Assigned Skills, and recursive composable Sub-Skills when
@@ -152,26 +157,138 @@ class TransferBundleService {
       }
     }
 
-    return TransferBundle(
-      skills: allSkills
-          .where((s) => selection.finalSkillIds.contains(s.id))
-          .map((s) => s.copyWith(
-                clearDraftOfSkillId: true,
-                clearPreviousVersionSnapshot: true,
-              ))
-          .toList(),
-      personas: allPersonas
-          .where((p) => selection.finalPersonaIds.contains(p.id))
-          .map((p) => p.copyWith(
-                clearDraftOfPersonaId: true,
-                clearPreviousVersionSnapshot: true,
-              ))
-          .toList(),
-      routines: allRoutines
-          .where((r) => selection.finalRoutineIds.contains(r.id))
-          .toList(),
-      personaMemories: filteredMemories,
+    final exportedSkills = allSkills
+        .where((s) => selection.finalSkillIds.contains(s.id))
+        .map((s) => s.copyWith(
+              clearDraftOfSkillId: true,
+              clearPreviousVersionSnapshot: true,
+            ))
+        .toList();
+    final exportedPersonas = allPersonas
+        .where((p) => selection.finalPersonaIds.contains(p.id))
+        .map((p) => p.copyWith(
+              clearDraftOfPersonaId: true,
+              clearPreviousVersionSnapshot: true,
+            ))
+        .toList();
+    final exportedRoutines = allRoutines
+        .where((r) => selection.finalRoutineIds.contains(r.id))
+        .toList();
+
+    final mcpRequirements = _collectRequiredMcpTools(
+      skills: exportedSkills,
+      personas: exportedPersonas,
     );
+
+    return TransferBundle(
+      skills: exportedSkills,
+      personas: exportedPersonas,
+      routines: exportedRoutines,
+      personaMemories: filteredMemories,
+      requiredMcpTools: mcpRequirements,
+    );
+  }
+
+  static ({String slug, String toolName})? _parseMcpToolRef(String raw) {
+    final trimmed = raw.trim();
+    if (!trimmed.startsWith('mcp__')) return null;
+    final rest = trimmed.substring(5);
+    final sep = rest.indexOf('__');
+    if (sep <= 0) return null;
+    final slug = rest.substring(0, sep);
+    final toolName = rest.substring(sep + 2);
+    if (slug.isEmpty || toolName.isEmpty) return null;
+    return (slug: slug, toolName: toolName);
+  }
+
+  List<McpToolRequirement> _collectRequiredMcpTools({
+    required List<CustomSkill> skills,
+    required List<AgentPersona> personas,
+  }) {
+    final out = <McpToolRequirement>[];
+    final seen = <String>{};
+
+    void addReq(McpToolRequirement req) {
+      final key =
+          '${req.sourceType}:${req.sourceId}:${req.serverSlug}:${req.toolName}';
+      if (seen.add(key)) out.add(req);
+    }
+
+    for (final skill in skills) {
+      for (final step in skill.steps) {
+        final hint = step.actionTypeHint?.trim() ?? '';
+        if (!hint.startsWith('mcp__')) continue;
+        final resolved = _mcpServers.resolveToolTarget(hint);
+        if (resolved != null) {
+          addReq(McpToolRequirement(
+            serverSlug: resolved.server.slug,
+            serverName: resolved.server.name,
+            toolName: resolved.tool.name,
+            sourceType: 'skill',
+            sourceId: skill.id,
+            sourceName: skill.name,
+          ));
+        } else {
+          final parsed = _parseMcpToolRef(hint);
+          if (parsed != null) {
+            final server = _mcpServers.getBySlug(parsed.slug);
+            addReq(McpToolRequirement(
+              serverSlug: parsed.slug,
+              serverName: server?.name ?? parsed.slug,
+              toolName: parsed.toolName,
+              sourceType: 'skill',
+              sourceId: skill.id,
+              sourceName: skill.name,
+            ));
+          }
+        }
+      }
+    }
+
+    for (final persona in personas) {
+      if (persona.mcpScopeMode != McpPersonaScopeMode.custom) continue;
+      for (final serverId in persona.allowedMcpServerIds ?? const <String>[]) {
+        final server = _mcpServers.getById(serverId);
+        if (server != null) {
+          addReq(McpToolRequirement(
+            serverSlug: server.slug,
+            serverName: server.name,
+            toolName: '*',
+            sourceType: 'persona',
+            sourceId: persona.id,
+            sourceName: persona.name,
+          ));
+        }
+      }
+      for (final rawTool in persona.allowedMcpTools ?? const <String>[]) {
+        final resolved = _mcpServers.resolveToolTarget(rawTool);
+        if (resolved != null) {
+          addReq(McpToolRequirement(
+            serverSlug: resolved.server.slug,
+            serverName: resolved.server.name,
+            toolName: resolved.tool.name,
+            sourceType: 'persona',
+            sourceId: persona.id,
+            sourceName: persona.name,
+          ));
+        } else {
+          final parsed = _parseMcpToolRef(rawTool);
+          if (parsed != null) {
+            final server = _mcpServers.getBySlug(parsed.slug);
+            addReq(McpToolRequirement(
+              serverSlug: parsed.slug,
+              serverName: server?.name ?? parsed.slug,
+              toolName: parsed.toolName,
+              sourceType: 'persona',
+              sourceId: persona.id,
+              sourceName: persona.name,
+            ));
+          }
+        }
+      }
+    }
+
+    return out;
   }
 
   /// Async bundle builder that loads fresh persisted memory states from disk.
@@ -291,12 +408,63 @@ class TransferBundleService {
       );
     }).toList();
 
-    return ImportReviewPlan(
+    final plan = ImportReviewPlan(
       bundle: bundle,
       skillReviews: skillReviews,
       personaReviews: personaReviews,
       routineReviews: routineReviews,
     );
+    plan.missingMcpRequirements = findMissingMcpRequirements(plan);
+    return plan;
+  }
+
+  List<McpToolRequirement> findMissingMcpRequirements(ImportReviewPlan plan) {
+    final activeSkillIds = plan.skillReviews
+        .where((r) => r.willBeApplied)
+        .map((r) => r.id)
+        .toSet();
+    final activePersonaIds = plan.personaReviews
+        .where((r) => r.willBeApplied)
+        .map((r) => r.id)
+        .toSet();
+
+    final candidates = <McpToolRequirement>[];
+    if (plan.bundle.requiredMcpTools.isNotEmpty) {
+      for (final req in plan.bundle.requiredMcpTools) {
+        final included = (req.sourceType == 'skill' &&
+                activeSkillIds.contains(req.sourceId)) ||
+            (req.sourceType == 'persona' &&
+                activePersonaIds.contains(req.sourceId));
+        if (included) candidates.add(req);
+      }
+    } else {
+      candidates.addAll(_collectRequiredMcpTools(
+        skills: plan.skillReviews
+            .where((r) => r.willBeApplied)
+            .map((r) => r.item)
+            .toList(),
+        personas: plan.personaReviews
+            .where((r) => r.willBeApplied)
+            .map((r) => r.item)
+            .toList(),
+      ));
+    }
+
+    final missing = <McpToolRequirement>[];
+    for (final req in candidates) {
+      final server = _mcpServers.getBySlug(req.serverSlug);
+      if (server == null || !server.isEnabled) {
+        missing.add(req);
+        continue;
+      }
+      if (req.toolName == '*') continue;
+      final hasTool = server.cachedTools.any((t) => t.name == req.toolName);
+      final isDisabled = server.disabledToolNames.contains(req.toolName);
+      if (!hasTool || isDisabled) {
+        missing.add(req);
+      }
+    }
+    return missing;
   }
 
   /// Checks whether any items currently marked for import depend on Skills or
@@ -689,6 +857,15 @@ class TransferBundleService {
     }
     if (local.memoryConfig != incoming.memoryConfig) {
       diffs.add('Memory guardrails modified');
+    }
+    final localMcpKey =
+        '${local.mcpScopeMode.storageValue}:${(local.allowedMcpServerIds ?? []).join(",")}:${(local.allowedMcpTools ?? []).join(",")}';
+    final incMcpKey =
+        '${incoming.mcpScopeMode.storageValue}:${(incoming.allowedMcpServerIds ?? []).join(",")}:${(incoming.allowedMcpTools ?? []).join(",")}';
+    if (localMcpKey != incMcpKey) {
+      diffs.add(
+        'MCP scope: ${local.mcpScopeMode.label} → ${incoming.mcpScopeMode.label}',
+      );
     }
     if (incomingMemory != null && !incomingMemory.isEmpty) {
       diffs.add('Includes Persona Memory (${incomingMemory.summaryCountsLabel})');

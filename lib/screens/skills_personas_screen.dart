@@ -15,6 +15,7 @@ import '../services/trigger_registry.dart';
 import '../widgets/ai_composer_sheet.dart';
 import '../widgets/compact_hub_ui.dart';
 import 'evaluation_workbench_screen.dart';
+import 'mcp_servers_screen.dart';
 import 'persona_editor_screen.dart';
 import 'persona_memory_screen.dart';
 import 'routine_editor_screen.dart';
@@ -850,11 +851,25 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
             icon: Icon(Icons.more_vert_rounded, color: palette.textPrimary),
             tooltip: 'Hub Actions',
             onSelected: (val) {
+              if (val == 'mcp_servers') {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const McpServersScreen()),
+                );
+              }
               if (val == 'export_all') _openTransferHub(tabIndex: 0);
               if (val == 'import_bundle') _openTransferHub(tabIndex: 1);
               if (val == 'reset_defaults') _confirmResetDefaults();
             },
             itemBuilder: (ctx) => [
+              const PopupMenuItem(
+                value: 'mcp_servers',
+                child: Row(children: [
+                  Icon(Icons.hub_outlined, size: 18),
+                  SizedBox(width: 8),
+                  Text('MCP Servers...'),
+                ]),
+              ),
               const PopupMenuItem(
                 value: 'export_all',
                 child: Row(children: [
