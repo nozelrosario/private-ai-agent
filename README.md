@@ -19,6 +19,7 @@
   - [8. Telegram Remote Ecosystem & Media Sharing](#8-telegram-remote-ecosystem--media-sharing)
   - [9. Unified Transfer Hub (Import / Export Bundles)](#9-unified-transfer-hub-import--export-bundles)
   - [10. Unified Native Phone, Hardware & Scoped File Tools + Origin Delivery](#10-unified-native-phone-hardware--scoped-file-tools--origin-delivery)
+  - [11. MCP Client Integration & Governed External Tools](#11-mcp-client-integration--governed-external-tools)
 - [Installation & Release Channels](#installation--release-channels)
 - [Setup Instructions (Including 100% Free Tier)](#setup-instructions-including-100-free-tier)
 - [Knowledge Base & Technical Documentation](#knowledge-base--technical-documentation)
@@ -57,6 +58,7 @@ PrivateAgent operates on a **Perception → Cognition → Action** feedback loop
 - **Unified Priority & FIFO Queue, Suspend & Yield & Floating Stop Pill:** Serializes screen automation tasks, orders pending automated routines by global sequence rank behind any earlier interactive tasks (`Chat`, `Telegram`, `Manual Run`, `Overlay`), suspends long-waiting `ask_human` runs into `waitingTasks` while releasing wake/overlay locks so other tasks keep running, resumes answered runs ahead of unstarted queued items, and renders an edge-docked draggable **`⏹ Stop`** pill (`+N` queued badge) over any app without extra overlay permissions.
 - **24/7 Telegram Ecosystem & Origin-Channel Media Delivery:** Native background polling with inline-keyboard confirmations, concurrent multi-checkpoint HITL routing via `reply_to_message` swipe-replies, full slash command suite (`/personas`, `/skills`, `/routines`, `/queue`, `/stop`, `/screenshot`), 4096-char chunking, extracted `final_response` summaries, and direct multipart `sendPhoto`/`sendVideo`/`sendAudio`/`sendDocument` delivery for captured photos, recordings, screenshots, and `MediaStore`/SAF files.
 - **Unified Transfer Hub (`privateagent_bundle_v1`):** Selectively export/import Personas, Skills, Routines, and Persona Memories with automatic dependency resolution, conflict diffing, and `Skip` / `Clone` / `Overwrite` (`Replace` or `Merge` memory) strategies.
+- **MCP Client Support (`AgentToolRegistry` + `McpClientService`):** Connect remote HTTPS or trusted LAN/Tailscale MCP servers over Streamable HTTP and Legacy SSE transports with fail-closed global/server/tool kill-switches, per-persona MCP scoping (`inheritGlobal` / `custom` / `none`), annotation-driven HITL & background safety gates, isolated credential storage with redaction (`McpSecretRedactor`), and Prompt-to-Skill import.
 - **Dual-Channel Signed Builds:** Side-by-side `PrivateAgent` (`stable`) and `PrivateAgent Beta` (`beta`) installs with persistent keystore signing for seamless in-place updates.
 
 ---
@@ -398,6 +400,17 @@ PrivateAgent exposes a single unified native tool catalog (`AgentToolRegistry`, 
 
 ---
 
+### 11. MCP Client Integration & Governed External Tools
+
+Configure external Model Context Protocol (MCP) servers under **Settings → MCP Servers** (`McpServersScreen`) or from the **Personas & Skills Hub** menu without bundling extra native binaries:
+
+- **Pure-Dart Spec-Compliant Transports (`McpClientService`):** Supports **Streamable HTTP** (`Mcp-Session-Id` lifecycle, `MCP-Protocol-Version` headers, `202` notifications, `DELETE` teardown, automatic `404` session re-initialization) and **Legacy HTTP+SSE** (`auto` downgrade on `404`/`405`/`400`/`406`/`415`, same-origin `endpoint` enforcement). Blocks HTTP redirects to prevent credential leakage and surfaces OAuth 2.1 `WWW-Authenticate` diagnostics cleanly.
+- **URL, TLS & Isolated Secret Security (`McpServerService` + `McpAuthProvider`):** Enforces HTTPS by default while permitting verified private LAN / Tailscale CIDR `http://` endpoints with explicit caution badges and optional per-host/port self-signed TLS pinning (`trustSelfSignedCert`). Stores Bearer, Basic, API Key, and Custom Header credentials solely in `mcp_secrets.json` (never exported in `TransferBundle`), paired with global `McpSecretRedactor` log/trace/history/memory scrubbing and `android:allowBackup="false"`.
+- **Fail-Closed Kill-Switches, Annotation Safety & Background Isolation:** Global `mcp_enabled` (default `false`) and `mcp_allow_background` (default `false`) switches immediately cancel active `McpCancelToken` RPCs on disable. Automated background routines reject any `askHuman` tool fail-closed (even if a callback would approve), honoring `readOnlyHint`/`destructiveHint`/`openWorldHint` annotations and per-tool inspector overrides.
+- **Persona Scoping, Tool Budget & Prompt-to-Skill Import (`McpServerInspectorScreen`):** Personas choose `inheritGlobal`, `custom` (server/tool allow-lists), or `none` (opt-out) with a configurable per-prompt MCP tool cap (`5..50`, default `20`). Exposed tools use deterministic sanitized `mcp__<server_slug>__<tool_name>` identifiers alongside resource/prompt meta-tools (`mcp_list_resources`, `mcp_read_resource`, `mcp_list_prompts`, `mcp_get_prompt`) and 1-tap Prompt-to-Skill import.
+
+---
+
 ## Installation & Release Channels
 
 Download pre-built APKs from the [Releases Page](https://github.com/nozelrosario/private-ai-agent/releases).
@@ -463,6 +476,8 @@ Android 13+ blocks Accessibility access for manually installed APKs by default:
   - [Unified Native Phone, Hardware & Scoped File Tools + Origin Delivery (#34)](docs/ISSUE_34_DEVICE_TOOLS_AND_DELIVERY_PLAN.md)
   - [Visual Step Thumbnails, Bounds Inspector & Local Golden Regression Suite (#37)](docs/ISSUE_37_VISUAL_SNAPSHOTS_AND_GOLDEN_SUITE_PLAN.md)
   - [Issue #37 EGM Review Decisions & Architectural Notes](docs/ISSUE_37_REVIEW_NOTES.md)
+  - [MCP Client Support in AgentToolRegistry (#38)](docs/ISSUE_38_MCP_CLIENT_PLAN.md)
+  - [Issue #38 EGM Review Decisions & Architectural Notes](docs/ISSUE_38_REVIEW_NOTES.md)
 
 ---
 
@@ -476,7 +491,12 @@ flutter analyze
 flutter test
 ```
 
-Test files (**16 suites, 187 tests**):
+Test files (**21 suites**):
+- `test/mcp_client_service_test.dart` — Local HTTP server MCP tests: URL/LAN/redirect/CORS guards, TLS pinning, Streamable HTTP lifecycle, `404` re-init, `auto` Legacy SSE fallback, unsolicited RPC `-32601`, OAuth `401` challenge parsing, >12k spill, 5 MB attachment limits, and `McpCancelToken`
+- `test/mcp_server_service_test.dart` — Separated server/secret persistence, `init(forceReload: true)`, corrupt JSON quarantine, immutable slug collision avoidance, auth-change secret cleanup, and 64-char tool name sanitization
+- `test/mcp_tool_registry_safety_test.dart` — `SkillActionTypes.normalize`, annotation precedence, persona MCP scoping & `promptToolCap`, fail-closed kill-switches & automated background HITL rejection, `McpSecretRedactor` scrubbing, and `TaskPromptBuilder` checks
+- `test/mcp_transfer_bundle_test.dart` — `required_mcp_tools` bundle metadata (zero credential export), legacy bundle compatibility, missing-server detection, and persona MCP scope diffs
+- `test/mcp_servers_screen_test.dart` — `SettingsScreen` push without `ListView`, `McpServersScreen` switches & edit secret preservation, `McpServerInspectorScreen` overrides & Prompt-to-Skill import, `SkillEditorScreen` missing MCP dropdown safety, and `PersonaEditorScreen` MCP scoping card
 - `test/about_screen_test.dart` — About screen summary card, live version retrieval, GitHub/docs/releases links, and contributor credits
 - `test/ai_service_test.dart` — String-aware JSON extraction/repair (including unquoted strings/newlines), structured JSON retries, NVIDIA model filtering
 - `test/autonomous_routines_test.dart` — Routine serialization, 5-level `RoutineTelegramNotifyLevel`, extended guardrails (`1–100` steps / `1–60m`), neutral `hitl_timeout`, global `reorderRoutines()` persistence, paused rank retention, deletion compaction, import overwrite/append placement, FNV-1a anti-looping ledger, structured trace logging
