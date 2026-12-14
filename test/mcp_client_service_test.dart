@@ -9,8 +9,9 @@ import 'package:private_agent/models/mcp_server.dart';
 import 'package:private_agent/services/mcp_auth_provider.dart';
 import 'package:private_agent/services/mcp_client_service.dart';
 
+class _RealHttpOverrides extends HttpOverrides {}
+
 void main() {
-  TestWidgetsFlutterBinding.ensureInitialized();
 
   late Directory tempDir;
 
@@ -25,13 +26,10 @@ void main() {
   });
 
   HttpClient _createRealHttpClient(McpServerConfig _) {
-    final prev = HttpOverrides.global;
-    HttpOverrides.global = null;
-    try {
-      return HttpClient();
-    } finally {
-      HttpOverrides.global = prev;
-    }
+    return HttpOverrides.runWithHttpOverrides(
+      HttpClient.new,
+      _RealHttpOverrides(),
+    );
   }
 
   McpClientService createClient([McpServerSecrets secrets = const McpServerSecrets()]) {

@@ -17,6 +17,8 @@ import 'package:private_agent/services/persona_memory_service.dart';
 import 'package:private_agent/services/task_history_logger.dart';
 import 'package:private_agent/services/task_prompt_builder.dart';
 
+class _RealHttpOverrides extends HttpOverrides {}
+
 class _NoOpAiService extends AiService {
   @override
   bool get isConfigured => false;
@@ -288,15 +290,10 @@ void main() {
 
     final client = McpClientService(
       authProvider: mcpService.createAuthProvider(),
-      httpClientFactory: (_) {
-        final prev = HttpOverrides.global;
-        HttpOverrides.global = null;
-        try {
-          return HttpClient();
-        } finally {
-          HttpOverrides.global = prev;
-        }
-      },
+      httpClientFactory: (_) => HttpOverrides.runWithHttpOverrides(
+        HttpClient.new,
+        _RealHttpOverrides(),
+      ),
       workspaceDirectoryProvider: () async => tempDir,
     );
     final registry = AgentToolRegistry(mcpServers: mcpService, mcpClient: client);
