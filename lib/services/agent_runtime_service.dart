@@ -17,8 +17,10 @@ import 'routine_ledger_service.dart';
 import 'routine_scheduler_service.dart';
 import 'routine_service.dart';
 import 'screen_automation_service.dart';
+import 'snapshot_settings_service.dart';
 import 'task_executor.dart';
 import 'task_queue_service.dart';
+import 'task_snapshot_service.dart';
 import 'telegram_service.dart';
 
 /// Shared singleton runtime that initializes and hosts background automation
@@ -123,6 +125,12 @@ class AgentRuntimeService {
       await HitlSettingsService().init();
     } catch (e) {
       developer.log('HitlSettingsService init error: $e', name: 'PrivateAgent');
+    }
+    try {
+      await SnapshotSettingsService().init();
+      unawaited(TaskSnapshotService().pruneByPolicy());
+    } catch (e) {
+      developer.log('SnapshotSettingsService init error: $e', name: 'PrivateAgent');
     }
 
     TaskExecutor? activeRoutineExecutor;

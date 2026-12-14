@@ -1,9 +1,22 @@
+import 'dart:convert';
 import '../models/agent_persona.dart';
+import '../models/agent_tool.dart';
+import '../models/autonomous_routine.dart';
 import '../models/custom_skill.dart';
+import '../models/golden_test.dart';
+import '../models/routine_trigger.dart';
+import 'agent_tool_registry.dart';
 import 'ai_service.dart';
+import 'app_launcher_service.dart';
 import 'custom_skill_service.dart';
 import 'persona_memory_service.dart';
+import 'persona_router_service.dart';
+import 'persona_service.dart';
+import 'screen_automation_service.dart';
+import 'shizuku_service.dart';
 import 'skill_router_service.dart';
+import 'task_prompt_builder.dart';
+import 'trigger_registry.dart';
 
 class DiffFieldItem {
   final String label;
@@ -113,13 +126,16 @@ class EvaluationService {
   final AiService _aiService;
   final CustomSkillService _skillService;
   final PersonaMemoryService _memoryService;
+  final PersonaService _personaService;
 
   EvaluationService(
     this._aiService, {
     CustomSkillService? skillService,
     PersonaMemoryService? memoryService,
+    PersonaService? personaService,
   })  : _skillService = skillService ?? CustomSkillService(),
-        _memoryService = memoryService ?? PersonaMemoryService();
+        _memoryService = memoryService ?? PersonaMemoryService(),
+        _personaService = personaService ?? PersonaService();
 
   /// Computes a structured comparison between [original] (nullable for new skills)
   /// and [candidate].
@@ -569,4 +585,752 @@ Briefly describe (in 2-4 sentences) how you would handle or respond to the user 
     }
     return result;
   }
+
+  /// Synchronous zero-HTTP deterministic pass across [cases] for pre-save / offline checks.
+  GoldenSuiteRunResult runOfflineDeterministicSuite({
+    required GoldenTargetType targetType,
+    required dynamic candidate,
+    dynamic original,
+    required List<GoldenTestCase> cases,
+  }) {
+    final results = <GoldenCaseResult>[];
+    for (final c in cases) {
+      results.add(
+        _evaluateCaseOfflineOnly(
+          targetType: targetType,
+          candidate: candidate,
+          original: original,
+          testCase: c,
+        ),
+      );
+    }
+    return GoldenSuiteRunResult(
+      executedAt: DateTime.now(),
+      includeLlmChecks: false,
+      cancelled: false,
+      hasOriginalBaseline: original != null,
+      caseResults: results,
+    );
+  }
+
+  /// Runs the hybrid Golden Regression Suite (Offline Deterministic + optional LLM Single-Step).
+  Future<GoldenSuiteRunResult> runGoldenRegressionSuite({
+    required GoldenTargetType targetType,
+    required dynamic candidate,
+    dynamic original,
+    required List<GoldenTestCase> cases,
+    bool includeLlmChecks = false,
+    CancellationToken? cancelToken,
+  }) async {
+    final results = <GoldenCaseResult>[];
+    bool cancelled = false;
+
+    for (final c in cases) {
+      if (cancelToken?.isCancelled == true) {
+        cancelled = true;
+        break;
+      }
+
+      if (!c.isEnabled) {
+        results.add(
+          GoldenCaseResult(
+            testCase: c,
+            hasOriginalBaseline: original != null,
+            originalPassed: original != null,
+            candidatePassed: true,
+            offlinePassed: true,
+            verdict: GoldenCaseVerdict.skipped,
+            llmNote: 'Disabled',
+          ),
+        );
+        continue;
+      }
+
+      final candOffline = _evaluateOfflineSide(
+        targetType: targetType,
+        evaluatedTarget: candidate,
+        testCase: c,
+      );
+      final origOffline = original != null
+          ? _evaluateOfflineSide(
+              targetType: targetType,
+              evaluatedTarget: original,
+              testCase: c,
+            )
+          : null;
+
+      final shouldRunLlm = includeLlmChecks && c.runLlmStepCheck;
+      if (!shouldRunLlm) {
+        results.add(
+          _combineCaseSides(
+            testCase: c,
+            hasOriginalBaseline: original != null,
+            candOffline: candOffline,
+            origOffline: origOffline,
+            llmNote: c.expectedAction != null && !candOffline.hasAssertions
+                ? 'Offline mode — action check skipped.'
+                : null,
+          ),
+        );
+        continue;
+      }
+
+      if (!_aiService.isConfigured) {
+        results.add(
+          _combineCaseSides(
+            testCase: c,
+            hasOriginalBaseline: original != null,
+            candOffline: candOffline,
+            origOffline: origOffline,
+            llmNote: 'API key not configured — LLM check skipped.',
+          ),
+        );
+        continue;
+      }
+
+      final candLlm = await _runLlmSingleStepCheck(
+        targetType: targetType,
+        evaluatedTarget: candidate,
+        matchedSkill: candOffline.matchedSkill,
+        matchedParams: candOffline.resolvedParams,
+        testCase: c,
+        cancelToken: cancelToken,
+      );
+      if (candLlm.cancelled || cancelToken?.isCancelled == true) {
+        cancelled = true;
+        break;
+      }
+
+      _LlmSideOutcome? origLlm;
+      if (original != null && origOffline != null) {
+        origLlm = await _runLlmSingleStepCheck(
+          targetType: targetType,
+          evaluatedTarget: original,
+          matchedSkill: origOffline.matchedSkill,
+          matchedParams: origOffline.resolvedParams,
+          testCase: c,
+          cancelToken: cancelToken,
+        );
+        if (origLlm.cancelled || cancelToken?.isCancelled == true) {
+          cancelled = true;
+          break;
+        }
+      }
+
+      results.add(
+        _combineCaseSides(
+          testCase: c,
+          hasOriginalBaseline: original != null,
+          candOffline: candOffline,
+          origOffline: origOffline,
+          candLlm: candLlm,
+          origLlm: origLlm,
+        ),
+      );
+    }
+
+    return GoldenSuiteRunResult(
+      executedAt: DateTime.now(),
+      includeLlmChecks: includeLlmChecks,
+      cancelled: cancelled,
+      hasOriginalBaseline: original != null,
+      caseResults: results,
+    );
+  }
+
+  GoldenCaseResult _evaluateCaseOfflineOnly({
+    required GoldenTargetType targetType,
+    required dynamic candidate,
+    dynamic original,
+    required GoldenTestCase testCase,
+  }) {
+    if (!testCase.isEnabled) {
+      return GoldenCaseResult(
+        testCase: testCase,
+        hasOriginalBaseline: original != null,
+        originalPassed: original != null,
+        candidatePassed: true,
+        offlinePassed: true,
+        verdict: GoldenCaseVerdict.skipped,
+        llmNote: 'Disabled',
+      );
+    }
+    final candOffline = _evaluateOfflineSide(
+      targetType: targetType,
+      evaluatedTarget: candidate,
+      testCase: testCase,
+    );
+    final origOffline = original != null
+        ? _evaluateOfflineSide(
+            targetType: targetType,
+            evaluatedTarget: original,
+            testCase: testCase,
+          )
+        : null;
+    return _combineCaseSides(
+      testCase: testCase,
+      hasOriginalBaseline: original != null,
+      candOffline: candOffline,
+      origOffline: origOffline,
+    );
+  }
+
+  _OfflineSideOutcome _evaluateOfflineSide({
+    required GoldenTargetType targetType,
+    required dynamic evaluatedTarget,
+    required GoldenTestCase testCase,
+  }) {
+    final failures = <String>[];
+    var hasAssertions = false;
+    CustomSkill? matchedSkill;
+    String? matchedCanonicalSkillId;
+    var resolvedParams = <String, String>{};
+    var warnings = <String>[];
+    String summary = '';
+
+    if (targetType == GoldenTargetType.skill) {
+      final skill = evaluatedTarget as CustomSkill;
+      final canonicalTargetId = skill.draftOfSkillId ?? skill.id;
+      final pool = _skillService
+          .getAllSkills(includeDisabled: false, includeDrafts: false)
+          .where((s) => s.id != skill.id && s.id != canonicalTargetId)
+          .toList();
+      if (skill.isEnabled) {
+        pool.add(skill);
+      }
+
+      final match = SkillRouterService.matchOfflineDeterministic(
+        userGoal: testCase.userPrompt,
+        availableSkills: pool,
+        manualParameters: testCase.manualParameters,
+      );
+      matchedSkill = match?.skill;
+      matchedCanonicalSkillId = matchedSkill == null
+          ? null
+          : (matchedSkill.draftOfSkillId ?? matchedSkill.id);
+
+      if (testCase.expectNoSkill) {
+        hasAssertions = true;
+        if (matchedSkill != null) {
+          failures.add(
+            'Expected no skill match, but matched "${matchedSkill.name}" ($matchedCanonicalSkillId).',
+          );
+        }
+      } else if (testCase.expectedSkillId != null &&
+          testCase.expectedSkillId!.trim().isNotEmpty) {
+        hasAssertions = true;
+        final expected = testCase.expectedSkillId!.trim();
+        final matchesTarget = matchedSkill != null &&
+            (matchedCanonicalSkillId == expected || matchedSkill.id == expected);
+        if (!matchesTarget) {
+          failures.add(
+            'Expected skill "$expected", got ${matchedCanonicalSkillId ?? "none"} offline.',
+          );
+        }
+      }
+
+      resolvedParams = _mergeSkillParameters(skill, testCase.manualParameters);
+      final expansion = _skillService.resolveExpandedSteps(
+        skill,
+        parameters: resolvedParams,
+      );
+      warnings = expansion.warnings;
+      if (!testCase.expectNoSkill && expansion.warnings.isNotEmpty) {
+        hasAssertions = true;
+        failures.add('Expansion warnings: ${expansion.warnings.join('; ')}');
+      }
+
+      _checkConfirmationAssertion(
+        testCase: testCase,
+        expandedSteps: expansion.steps,
+        failures: failures,
+        onAssertionChecked: () => hasAssertions = true,
+      );
+
+      if (testCase.manualParameters.isNotEmpty && !testCase.expectNoSkill) {
+        hasAssertions = true;
+        for (final p in skill.parameters) {
+          if (p.isRequired &&
+              (resolvedParams[p.name] == null ||
+                  resolvedParams[p.name]!.trim().isEmpty)) {
+            failures.add('Missing required parameter "${p.name}".');
+          }
+        }
+      }
+
+      if (testCase.expectedAction == null &&
+          testCase.expectedParamsContains.isNotEmpty) {
+        hasAssertions = true;
+        _checkParamsContains(
+          expected: testCase.expectedParamsContains,
+          actual: resolvedParams,
+          failures: failures,
+        );
+      }
+
+      summary = matchedSkill != null
+          ? 'Matched ${matchedSkill.name} (${expansion.steps.length} steps)'
+          : 'No offline keyword match (${expansion.steps.length} steps)';
+    } else {
+      final persona = evaluatedTarget as AgentPersona;
+      final canonicalTargetId = persona.draftOfPersonaId ?? persona.id;
+      final personaPool = _personaService
+          .getAllPersonas(includeDrafts: false)
+          .where((p) => p.id != persona.id && p.id != canonicalTargetId)
+          .toList()
+        ..add(persona);
+      final enabledSkills = _skillService.getAllSkills(
+        includeDisabled: false,
+        includeDrafts: false,
+      );
+
+      final router = PersonaRouterService(
+        _aiService,
+        personaService: _personaService,
+        skillService: _skillService,
+      );
+      final decision = router.resolveOfflineHeuristic(
+        testCase.userPrompt,
+        personasOverride: personaPool,
+        skillsOverride: enabledSkills,
+        routinesOverride: const <AutonomousRoutine>[],
+      );
+
+      final scopedSkills = _skillService.getSkillsByIds(
+        decision.persona.assignedSkillIds,
+        includeDisabled: false,
+        includeDrafts: false,
+      );
+      final match = SkillRouterService.matchOfflineDeterministic(
+        userGoal: decision.effectiveQuery,
+        availableSkills: scopedSkills,
+        manualParameters: testCase.manualParameters,
+      );
+      matchedSkill = match?.skill;
+      matchedCanonicalSkillId = matchedSkill == null
+          ? null
+          : (matchedSkill.draftOfSkillId ?? matchedSkill.id);
+
+      if (testCase.expectNoSkill) {
+        hasAssertions = true;
+        if (matchedSkill != null) {
+          failures.add(
+            'Expected no skill match, but persona "${decision.persona.name}" matched "$matchedCanonicalSkillId".',
+          );
+        }
+      } else if (testCase.expectedSkillId != null &&
+          testCase.expectedSkillId!.trim().isNotEmpty) {
+        hasAssertions = true;
+        final expected = testCase.expectedSkillId!.trim();
+        final matches = matchedSkill != null &&
+            (matchedCanonicalSkillId == expected || matchedSkill.id == expected);
+        if (!matches) {
+          failures.add(
+            'Persona "${decision.persona.name}" routed skill ${matchedCanonicalSkillId ?? "none"} instead of "$expected".',
+          );
+        }
+      }
+
+      if (matchedSkill != null) {
+        resolvedParams =
+            _mergeSkillParameters(matchedSkill, testCase.manualParameters);
+        final expansion = _skillService.resolveExpandedSteps(
+          matchedSkill,
+          parameters: resolvedParams,
+        );
+        warnings = expansion.warnings;
+        if (!testCase.expectNoSkill && expansion.warnings.isNotEmpty) {
+          hasAssertions = true;
+          failures.add('Expansion warnings: ${expansion.warnings.join('; ')}');
+        }
+        _checkConfirmationAssertion(
+          testCase: testCase,
+          expandedSteps: expansion.steps,
+          failures: failures,
+          onAssertionChecked: () => hasAssertions = true,
+        );
+        if (testCase.expectedAction == null &&
+            testCase.expectedParamsContains.isNotEmpty) {
+          hasAssertions = true;
+          _checkParamsContains(
+            expected: testCase.expectedParamsContains,
+            actual: resolvedParams,
+            failures: failures,
+          );
+        }
+      } else if (testCase.expectedRequiresConfirmation != null) {
+        hasAssertions = true;
+        failures.add(
+          'Expected confirmation gate check, but no skill matched offline.',
+        );
+      } else if (testCase.expectedAction == null &&
+          testCase.expectedParamsContains.isNotEmpty) {
+        hasAssertions = true;
+        failures.add('Expected parameters could not be verified without a skill match.');
+      }
+
+      summary =
+          'Persona ${decision.persona.name} -> ${matchedCanonicalSkillId ?? "direct chat"}';
+    }
+
+    return _OfflineSideOutcome(
+      passed: failures.isEmpty,
+      hasAssertions: hasAssertions,
+      failures: failures,
+      warnings: warnings,
+      matchedSkill: matchedSkill,
+      matchedCanonicalSkillId: matchedCanonicalSkillId,
+      resolvedParams: resolvedParams,
+      summary: summary,
+    );
+  }
+
+  static Map<String, String> _mergeSkillParameters(
+    CustomSkill skill,
+    Map<String, String> manualParameters,
+  ) {
+    final merged = <String, String>{};
+    for (final p in skill.parameters) {
+      if (p.defaultValue != null && p.defaultValue!.isNotEmpty) {
+        merged[p.name] = p.defaultValue!;
+      }
+    }
+    manualParameters.forEach((k, v) {
+      if (v.isNotEmpty) merged[k] = v;
+    });
+    return merged;
+  }
+
+  static void _checkConfirmationAssertion({
+    required GoldenTestCase testCase,
+    required List<ResolvedRecipeStep> expandedSteps,
+    required List<String> failures,
+    required void Function() onAssertionChecked,
+  }) {
+    final expectedConfirm = testCase.expectedRequiresConfirmation;
+    if (expectedConfirm == null) return;
+    onAssertionChecked();
+
+    if (testCase.recipeStepIndex != null) {
+      final idx = testCase.recipeStepIndex!;
+      if (idx < 0 || idx >= expandedSteps.length) {
+        failures.add(
+          'Recipe step index $idx out of bounds (${expandedSteps.length} steps).',
+        );
+        return;
+      }
+      final actual = expandedSteps[idx].step.requiresConfirmation;
+      if (actual != expectedConfirm) {
+        failures.add(
+          'Step ${idx + 1} confirmation=$actual (expected $expectedConfirm).',
+        );
+      }
+      return;
+    }
+
+    final anyConfirm = expandedSteps.any((s) => s.step.requiresConfirmation);
+    if (anyConfirm != expectedConfirm) {
+      failures.add(
+        'Skill confirmation=$anyConfirm (expected $expectedConfirm).',
+      );
+    }
+  }
+
+  static void _checkParamsContains({
+    required Map<String, String> expected,
+    required Map<String, dynamic> actual,
+    required List<String> failures,
+  }) {
+    expected.forEach((k, expectedVal) {
+      final actualVal = actual[k]?.toString() ?? '';
+      if (!actualVal.toLowerCase().contains(expectedVal.toLowerCase())) {
+        failures.add(
+          'Param "$k"="${actualVal}" did not contain "$expectedVal".',
+        );
+      }
+    });
+  }
+
+  Future<_LlmSideOutcome> _runLlmSingleStepCheck({
+    required GoldenTargetType targetType,
+    required dynamic evaluatedTarget,
+    required CustomSkill? matchedSkill,
+    required Map<String, String> matchedParams,
+    required GoldenTestCase testCase,
+    CancellationToken? cancelToken,
+  }) async {
+    final AgentPersona? persona = targetType == GoldenTargetType.persona
+        ? (evaluatedTarget as AgentPersona)
+        : null;
+    final CustomSkill? activeRecipe = targetType == GoldenTargetType.skill
+        ? (testCase.expectNoSkill ? null : evaluatedTarget as CustomSkill)
+        : matchedSkill;
+
+    final screenText = ScreenFormatter.formatNodes(
+      nodes: testCase.mockScreenNodes,
+      packageName: testCase.mockScreenPackage.isNotEmpty
+          ? testCase.mockScreenPackage
+          : null,
+      task: testCase.userPrompt,
+      compressed: _aiService.useScreenCompression,
+    );
+
+    String triggerBlock = '';
+    if (testCase.mockTriggerPayload != null &&
+        testCase.mockTriggerPayload!.isNotEmpty) {
+      final evt = TriggerEvent(
+        triggerType: testCase.mockTriggerPayload!['trigger_type']?.toString() ??
+            'golden_fixture',
+        payload: testCase.mockTriggerPayload!,
+      );
+      triggerBlock = '\n${TriggerRegistry().buildPromptContextBlock(evt)}\n';
+    }
+
+    String recipeDirective = '';
+    if (activeRecipe != null) {
+      final expansion = _skillService.resolveExpandedSteps(
+        activeRecipe,
+        parameters: matchedParams,
+      );
+      if (expansion.steps.isNotEmpty) {
+        final idx = (testCase.recipeStepIndex ?? 0)
+            .clamp(0, expansion.steps.length - 1);
+        recipeDirective = TaskPromptBuilder.buildRecipeDirective(
+          activeRecipe: activeRecipe,
+          expandedRecipeSteps: expansion.steps,
+          recipeStepIndex: idx,
+        );
+      }
+    }
+
+    String memoryBlock = '';
+    if (persona != null) {
+      final lookupPersona =
+          persona.isDraft && persona.draftOfPersonaId != null
+              ? persona.copyWith(id: persona.draftOfPersonaId)
+              : persona;
+      final mem = await _memoryService.buildPromptContext(
+        lookupPersona,
+        queryText: testCase.userPrompt,
+        screenContent: screenText,
+      );
+      if (mem.isNotEmpty) memoryBlock = '\n$mem\n';
+    }
+
+    final historyLines = <String>[];
+    if (testCase.priorActionHistory != null) {
+      for (final h in testCase.priorActionHistory!) {
+        final sNum = h['step']?.toString() ?? '?';
+        final hAct = h['action']?.toString() ?? '';
+        final hStatus = h['status']?.toString() ?? '';
+        if (hAct.isNotEmpty) {
+          historyLines.add('Step $sNum: $hAct -> $hStatus');
+        }
+      }
+    }
+
+    final personaModifier = persona != null
+        ? TaskPromptBuilder.formatPersonaModifier(persona)
+        : '';
+    final systemPrompt = TaskPromptBuilder.buildTaskSystemPrompt(
+      toolRegistry: AgentToolRegistry(
+        screenAutomation: ScreenAutomationService(),
+        appLauncher: AppLauncherService(),
+        shizuku: ShizukuService(),
+      ),
+      origin: TaskOriginContext.homeChat(),
+      includeNotifyUser: true,
+      includeAskHuman: true,
+    );
+    final userPrompt = TaskPromptBuilder.buildStepUserPrompt(
+      userGoal: testCase.userPrompt,
+      screenContent: screenText,
+      stepNumber: (testCase.recipeStepIndex ?? 0) + 1,
+      maxSteps: 15,
+      personaModifier: personaModifier,
+      triggerContextBlock: triggerBlock,
+      memoryBlock: memoryBlock,
+      recipeDirective: recipeDirective,
+      executedActionHistory: historyLines,
+      previousActionResult: testCase.previousActionResult,
+    );
+
+    if (cancelToken?.isCancelled == true) {
+      return const _LlmSideOutcome(passed: false, cancelled: true);
+    }
+
+    try {
+      final aiFuture = AiService.runWithCancellationCheck(
+        () => cancelToken?.isCancelled ?? false,
+        () => _aiService.sendTaskMessage(
+          systemPrompt,
+          userPrompt,
+          temperatureOverride: persona?.temperatureOverride,
+        ),
+      );
+      final AiResponse? response = cancelToken != null
+          ? await Future.any<AiResponse?>([
+              aiFuture.then<AiResponse?>((r) => r),
+              cancelToken.cancelledFuture.then<AiResponse?>((_) => null),
+            ])
+          : await aiFuture;
+
+      if (response == null || cancelToken?.isCancelled == true) {
+        return const _LlmSideOutcome(passed: false, cancelled: true);
+      }
+
+      final jsonStr = AiService.extractJsonObject(response.content);
+      final parsed = jsonDecode(jsonStr) as Map<String, dynamic>;
+      final actualAction = parsed['action']?.toString().trim() ?? '';
+      final actualParams = parsed['params'] is Map
+          ? Map<String, dynamic>.from(parsed['params'] as Map)
+          : const <String, dynamic>{};
+
+      final failures = <String>[];
+      if (testCase.expectedAction != null &&
+          testCase.expectedAction!.trim().isNotEmpty &&
+          actualAction != testCase.expectedAction!.trim()) {
+        failures.add(
+          'Expected action "${testCase.expectedAction}", got "$actualAction".',
+        );
+      }
+      if (testCase.expectedParamsContains.isNotEmpty) {
+        _checkParamsContains(
+          expected: testCase.expectedParamsContains,
+          actual: actualParams,
+          failures: failures,
+        );
+      }
+
+      return _LlmSideOutcome(
+        passed: failures.isEmpty,
+        failures: failures,
+        action: actualAction,
+        params: actualParams,
+      );
+    } catch (e) {
+      if (cancelToken?.isCancelled == true) {
+        return const _LlmSideOutcome(passed: false, cancelled: true);
+      }
+      return _LlmSideOutcome(
+        passed: false,
+        failures: ['LLM step check error: $e'],
+      );
+    }
+  }
+
+  GoldenCaseResult _combineCaseSides({
+    required GoldenTestCase testCase,
+    required bool hasOriginalBaseline,
+    required _OfflineSideOutcome candOffline,
+    _OfflineSideOutcome? origOffline,
+    _LlmSideOutcome? candLlm,
+    _LlmSideOutcome? origLlm,
+    String? llmNote,
+  }) {
+    final llmRan = candLlm != null && !candLlm.cancelled;
+    final pureLlmWithoutRun =
+        !llmRan && !candOffline.hasAssertions && testCase.expectedAction != null;
+
+    if (pureLlmWithoutRun) {
+      return GoldenCaseResult(
+        testCase: testCase,
+        hasOriginalBaseline: hasOriginalBaseline,
+        originalPassed: hasOriginalBaseline,
+        candidatePassed: true,
+        offlinePassed: candOffline.passed,
+        llmRan: false,
+        verdict: GoldenCaseVerdict.skipped,
+        candidateMatchedSkillId: candOffline.matchedCanonicalSkillId,
+        candidateWarnings: candOffline.warnings,
+        originalSummary: origOffline?.summary,
+        candidateSummary: candOffline.summary,
+        llmNote: llmNote ?? 'Requires LLM pass to verify action assertion.',
+      );
+    }
+
+    final candFailures = <String>[
+      ...candOffline.failures,
+      if (candLlm != null) ...candLlm.failures,
+    ];
+    final origFailures = <String>[
+      if (origOffline != null) ...origOffline.failures,
+      if (origLlm != null) ...origLlm.failures,
+    ];
+
+    final candPassed = candFailures.isEmpty;
+    final origPassed = hasOriginalBaseline ? origFailures.isEmpty : true;
+
+    final GoldenCaseVerdict verdict;
+    if (!hasOriginalBaseline) {
+      verdict =
+          candPassed ? GoldenCaseVerdict.passed : GoldenCaseVerdict.failed;
+    } else if (origPassed && candPassed) {
+      verdict = GoldenCaseVerdict.passed;
+    } else if (origPassed && !candPassed) {
+      verdict = GoldenCaseVerdict.regressed;
+    } else if (!origPassed && candPassed) {
+      verdict = GoldenCaseVerdict.improved;
+    } else {
+      verdict = GoldenCaseVerdict.failed;
+    }
+
+    return GoldenCaseResult(
+      testCase: testCase,
+      hasOriginalBaseline: hasOriginalBaseline,
+      originalPassed: origPassed,
+      candidatePassed: candPassed,
+      offlinePassed: candOffline.passed,
+      llmRan: llmRan,
+      llmPassed: llmRan ? candLlm.passed : null,
+      verdict: verdict,
+      offlineFailures: candFailures,
+      originalFailures: origFailures,
+      originalSummary: origOffline?.summary,
+      candidateSummary: candOffline.summary,
+      candidateMatchedSkillId: candOffline.matchedCanonicalSkillId,
+      candidateAction: candLlm?.action,
+      candidateParams: candLlm?.params,
+      candidateWarnings: candOffline.warnings,
+      llmNote: llmNote,
+    );
+  }
+}
+
+class _OfflineSideOutcome {
+  final bool passed;
+  final bool hasAssertions;
+  final List<String> failures;
+  final List<String> warnings;
+  final CustomSkill? matchedSkill;
+  final String? matchedCanonicalSkillId;
+  final Map<String, String> resolvedParams;
+  final String summary;
+
+  const _OfflineSideOutcome({
+    required this.passed,
+    required this.hasAssertions,
+    required this.failures,
+    required this.warnings,
+    required this.matchedSkill,
+    required this.matchedCanonicalSkillId,
+    required this.resolvedParams,
+    required this.summary,
+  });
+}
+
+class _LlmSideOutcome {
+  final bool passed;
+  final bool cancelled;
+  final List<String> failures;
+  final String? action;
+  final Map<String, dynamic>? params;
+
+  const _LlmSideOutcome({
+    required this.passed,
+    this.cancelled = false,
+    this.failures = const [],
+    this.action,
+    this.params,
+  });
 }

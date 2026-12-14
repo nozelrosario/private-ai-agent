@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/agent_persona.dart';
+import '../models/golden_test.dart';
+import 'golden_test_service.dart';
 import 'hardware_settings_service.dart';
 import 'persona_memory_service.dart';
 
@@ -462,6 +464,16 @@ class PersonaService {
     if (target != null && !target.isDraft) {
       await PersonaMemoryService().deleteMemoryForPersona(id);
     }
+    if (!_skipDiskIoForTest || GoldenTestService().isConfiguredForTest) {
+      final shouldCascade =
+          target == null || !target.isDraft || target.draftOfPersonaId == null;
+      if (shouldCascade) {
+        await GoldenTestService().deleteCasesForTarget(
+          GoldenTargetType.persona,
+          id,
+        );
+      }
+    }
     if (_activePersonaId == id) {
       final remaining = getAllPersonas();
       if (remaining.isNotEmpty) {
@@ -483,9 +495,21 @@ class PersonaService {
 
   Future<void> resetToDefaults() async {
     final previousIds = _personas.where((p) => !p.isDraft).map((p) => p.id).toList();
+    final previousFixtureIds = _personas
+        .where((p) => !p.isDraft || p.draftOfPersonaId == null)
+        .map((p) => p.id)
+        .toList();
     _personas = _getDefaultPersonas();
     for (final oldId in previousIds) {
       await PersonaMemoryService().deleteMemoryForPersona(oldId);
+    }
+    if (!_skipDiskIoForTest || GoldenTestService().isConfiguredForTest) {
+      for (final oldId in previousFixtureIds) {
+        await GoldenTestService().deleteCasesForTarget(
+          GoldenTargetType.persona,
+          oldId,
+        );
+      }
     }
     _activePersonaId = _personas.first.id;
     if (!_skipDiskIoForTest) {

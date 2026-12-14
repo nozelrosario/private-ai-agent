@@ -21,6 +21,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.text.InputType
 import android.util.Base64
 import android.util.TypedValue
 import android.view.Display
@@ -37,7 +38,9 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.RequiresApi
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class AgentAccessibilityService : AccessibilityService() {
 
@@ -62,6 +65,12 @@ class AgentAccessibilityService : AccessibilityService() {
     companion object {
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
         private const val AGENT_ACTION_SUPPRESSION_MS = 2000L
+        private const val SCREENSHOT_COOLDOWN_MS = 1100L
+
+        private val screenshotExecutor = Executors.newSingleThreadExecutor()
+        private val screenshotLock = Any()
+        @Volatile
+        private var lastScreenshotElapsedMs: Long = 0L
 
         var instance: AgentAccessibilityService? = null
             private set
@@ -321,35 +330,91 @@ class AgentAccessibilityService : AccessibilityService() {
 
     // ─── Screen Reading ──────────────────────────────────────────
 
+    private fun isPasswordNode(node: AccessibilityNodeInfo): Boolean {
+        if (node.isPassword) return true
+        val inputType = node.inputType
+        val inputClass = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        if (inputClass == InputType.TYPE_CLASS_TEXT && (
+            variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+            variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+            variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+        )) {
+            return true
+        }
+        if (inputClass == InputType.TYPE_CLASS_NUMBER &&
+            variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        ) {
+            return true
+        }
+        return false
+    }
+
     /** Dump the current screen as a flat list of UI elements */
     fun dumpScreen(): List<Map<String, Any?>> {
+        return dumpScreenInternal(trackPassword = false).nodes
+    }
+
+    /** Dump screen elements along with foreground/visible package and password visibility metadata */
+    fun dumpScreenWithMeta(): Map<String, Any?> {
+        val result = dumpScreenInternal(trackPassword = true)
+        return mapOf(
+            "nodes" to result.nodes,
+            "packageName" to getCurrentPackage(),
+            "visiblePackages" to result.visiblePackages,
+            "hasVisiblePasswordField" to result.hasVisiblePasswordField
+        )
+    }
+
+    private data class DumpScreenInternalResult(
+        val nodes: List<Map<String, Any?>>,
+        val visiblePackages: List<String>,
+        val hasVisiblePasswordField: Boolean
+    )
+
+    private fun dumpScreenInternal(trackPassword: Boolean): DumpScreenInternalResult {
         val nodes = mutableListOf<Map<String, Any?>>()
+        val visiblePackages = mutableListOf<String>()
+        val hasPasswordRef = booleanArrayOf(false)
         val allWindows = windows
         if (allWindows == null || allWindows.isEmpty()) {
-            val root = rootInActiveWindow ?: return emptyList()
-            if (root.packageName?.toString() != ownPackageName) {
-                traverseNode(root, nodes, 0)
+            val root = rootInActiveWindow ?: return DumpScreenInternalResult(emptyList(), emptyList(), false)
+            val pkg = root.packageName?.toString()
+            if (!pkg.isNullOrEmpty()) {
+                visiblePackages.add(pkg)
+            }
+            if (pkg != ownPackageName) {
+                traverseNode(root, nodes, 0, trackPassword, hasPasswordRef)
             }
             root.recycle()
-            return nodes
+            return DumpScreenInternalResult(nodes, visiblePackages, hasPasswordRef[0])
         }
-        
+
         for (window in allWindows) {
             val root = window.root ?: continue
-            if (root.packageName?.toString() == ownPackageName) {
+            val pkg = root.packageName?.toString()
+            if (window.type == AccessibilityWindowInfo.TYPE_APPLICATION && !pkg.isNullOrEmpty() && !visiblePackages.contains(pkg)) {
+                visiblePackages.add(pkg)
+            }
+            val checkPasswordInWindow = trackPassword &&
+                window.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD &&
+                pkg != ownPackageName
+            if (pkg == ownPackageName) {
                 root.recycle()
                 continue
             }
-            traverseNode(root, nodes, 0)
+            traverseNode(root, nodes, 0, checkPasswordInWindow, hasPasswordRef)
             root.recycle()
         }
-        return nodes
+        return DumpScreenInternalResult(nodes, visiblePackages, hasPasswordRef[0])
     }
 
     private fun traverseNode(
         node: AccessibilityNodeInfo,
         nodes: MutableList<Map<String, Any?>>,
-        depth: Int
+        depth: Int,
+        trackPassword: Boolean,
+        hasPasswordRef: BooleanArray
     ) {
         val rect = Rect()
         node.getBoundsInScreen(rect)
@@ -364,10 +429,14 @@ class AgentAccessibilityService : AccessibilityService() {
         if (!node.isVisibleToUser || isZeroSize) {
             for (i in 0 until node.childCount) {
                 val child = node.getChild(i) ?: continue
-                traverseNode(child, nodes, depth + 1)
+                traverseNode(child, nodes, depth + 1, trackPassword, hasPasswordRef)
                 child.recycle()
             }
             return
+        }
+
+        if (trackPassword && !hasPasswordRef[0] && isPasswordNode(node)) {
+            hasPasswordRef[0] = true
         }
 
         // Only include nodes that have text/description or are interactive
@@ -400,39 +469,147 @@ class AgentAccessibilityService : AccessibilityService() {
 
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            traverseNode(child, nodes, depth + 1)
+            traverseNode(child, nodes, depth + 1, trackPassword, hasPasswordRef)
             child.recycle()
         }
     }
 
-    /** Capture screenshot as Base64 string */
+    /** Capture screenshot as Base64 string, coordinating shared 1100ms OS cooldown */
     @RequiresApi(Build.VERSION_CODES.R)
     fun takeScreenshot(callback: (String?) -> Unit) {
+        val now = SystemClock.elapsedRealtime()
+        val waitMs = synchronized(screenshotLock) {
+            val elapsed = now - lastScreenshotElapsedMs
+            if (lastScreenshotElapsedMs > 0L && elapsed < SCREENSHOT_COOLDOWN_MS) {
+                SCREENSHOT_COOLDOWN_MS - elapsed
+            } else {
+                0L
+            }
+        }
+        if (waitMs > 0L) {
+            stopOverlayHandler.postDelayed({ performFullTakeScreenshot(callback) }, waitMs)
+        } else {
+            performFullTakeScreenshot(callback)
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun performFullTakeScreenshot(callback: (String?) -> Unit) {
+        synchronized(screenshotLock) {
+            lastScreenshotElapsedMs = SystemClock.elapsedRealtime()
+        }
         takeScreenshot(
             Display.DEFAULT_DISPLAY,
-            mainExecutor,
+            screenshotExecutor,
             object : TakeScreenshotCallback {
                 override fun onSuccess(screenshotResult: ScreenshotResult) {
-                    val hardwareBuffer = screenshotResult.hardwareBuffer
-                    val bitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, screenshotResult.colorSpace)
-                        ?.copy(Bitmap.Config.ARGB_8888, false)
-                    
-                    hardwareBuffer.close()
-
-                    if (bitmap != null) {
-                        // Compress to lower quality JPEG to save bytes for the API
-                        val byteArrayOutputStream = ByteArrayOutputStream()
-                        bitmap.compress(Bitmap.CompressFormat.JPEG, 60, byteArrayOutputStream)
-                        val byteArray = byteArrayOutputStream.toByteArray()
-                        val base64String = Base64.encodeToString(byteArray, Base64.NO_WRAP)
-                        callback(base64String)
-                    } else {
-                        callback(null)
+                    var hwBitmap: Bitmap? = null
+                    var argbBitmap: Bitmap? = null
+                    val base64String = try {
+                        val hardwareBuffer = screenshotResult.hardwareBuffer
+                        hwBitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, screenshotResult.colorSpace)
+                        hardwareBuffer.close()
+                        argbBitmap = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                        if (argbBitmap != null) {
+                            val byteArrayOutputStream = ByteArrayOutputStream()
+                            argbBitmap.compress(Bitmap.CompressFormat.JPEG, 60, byteArrayOutputStream)
+                            Base64.encodeToString(byteArrayOutputStream.toByteArray(), Base64.NO_WRAP)
+                        } else {
+                            null
+                        }
+                    } catch (_: Throwable) {
+                        null
+                    } finally {
+                        argbBitmap?.recycle()
+                        hwBitmap?.recycle()
                     }
+                    stopOverlayHandler.post { callback(base64String) }
                 }
 
                 override fun onFailure(errorCode: Int) {
-                    callback(null)
+                    stopOverlayHandler.post { callback(null) }
+                }
+            }
+        )
+    }
+
+    /** Capture downscaled JPEG thumbnail bytes + pre-downscale physical screen dimensions */
+    @RequiresApi(Build.VERSION_CODES.R)
+    fun takeThumbnailScreenshot(
+        maxWidthPx: Int = 480,
+        quality: Int = 50,
+        callback: (Map<String, Any>?) -> Unit
+    ) {
+        val now = SystemClock.elapsedRealtime()
+        val canCapture = synchronized(screenshotLock) {
+            if (lastScreenshotElapsedMs > 0L && (now - lastScreenshotElapsedMs) < SCREENSHOT_COOLDOWN_MS) {
+                false
+            } else {
+                lastScreenshotElapsedMs = now
+                true
+            }
+        }
+        if (!canCapture) {
+            stopOverlayHandler.post { callback(null) }
+            return
+        }
+
+        takeScreenshot(
+            Display.DEFAULT_DISPLAY,
+            screenshotExecutor,
+            object : TakeScreenshotCallback {
+                override fun onSuccess(screenshotResult: ScreenshotResult) {
+                    var hwBitmap: Bitmap? = null
+                    var argbBitmap: Bitmap? = null
+                    var scaledBitmap: Bitmap? = null
+                    val payload: Map<String, Any>? = try {
+                        val hardwareBuffer = screenshotResult.hardwareBuffer
+                        val rawWidth = hardwareBuffer.width
+                        val rawHeight = hardwareBuffer.height
+                        hwBitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, screenshotResult.colorSpace)
+                        hardwareBuffer.close()
+
+                        argbBitmap = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                        if (argbBitmap != null && rawWidth > 0 && rawHeight > 0) {
+                            val targetMaxW = maxWidthPx.coerceAtLeast(64)
+                            val targetBitmap: Bitmap = if (rawWidth > targetMaxW) {
+                                val targetH = ((rawHeight.toFloat() / rawWidth.toFloat()) * targetMaxW)
+                                    .roundToInt()
+                                    .coerceAtLeast(1)
+                                val scaled = Bitmap.createScaledBitmap(argbBitmap, targetMaxW, targetH, true)
+                                scaledBitmap = scaled
+                                scaled
+                            } else {
+                                argbBitmap
+                            }
+                            val baos = ByteArrayOutputStream()
+                            targetBitmap.compress(
+                                Bitmap.CompressFormat.JPEG,
+                                quality.coerceIn(10, 95),
+                                baos
+                            )
+                            mapOf(
+                                "bytes" to baos.toByteArray(),
+                                "screen_width" to rawWidth,
+                                "screen_height" to rawHeight
+                            )
+                        } else {
+                            null
+                        }
+                    } catch (_: Throwable) {
+                        null
+                    } finally {
+                        if (scaledBitmap != null && scaledBitmap !== argbBitmap) {
+                            scaledBitmap?.recycle()
+                        }
+                        argbBitmap?.recycle()
+                        hwBitmap?.recycle()
+                    }
+                    stopOverlayHandler.post { callback(payload) }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    stopOverlayHandler.post { callback(null) }
                 }
             }
         )
@@ -440,33 +617,38 @@ class AgentAccessibilityService : AccessibilityService() {
 
     // ─── Actions ─────────────────────────────────────────────────
 
+    private fun rectToList(rect: Rect): List<Int> =
+        listOf(rect.left, rect.top, rect.right, rect.bottom)
+
     /** Find and click a node by its text content */
     fun clickByText(targetText: String): Boolean {
+        return clickByTextDetailed(targetText)["success"] == true
+    }
+
+    /** Find and click a node by its text content, returning matched/clicked bounds and tap coordinates */
+    fun clickByTextDetailed(targetText: String): Map<String, Any?> {
         for (window in windows) {
             val root = window.root ?: continue
             if (root.packageName?.toString() == ownPackageName) {
                 root.recycle()
                 continue
             }
-            // Prefer an actual suggestion/button over an editable search field
-            // that contains the same query. Editables remain the final fallback
-            // so the agent can still focus a search box by its label.
-            val result = findAndClickNode(root, targetText, true, true)
-                || findAndClickNode(root, targetText, false, true)
-                || findAndClickNode(root, targetText, true, false)
-                || findAndClickNode(root, targetText, false, false)
+            val result = findAndClickNodeDetailed(root, targetText, true, true)
+                ?: findAndClickNodeDetailed(root, targetText, false, true)
+                ?: findAndClickNodeDetailed(root, targetText, true, false)
+                ?: findAndClickNodeDetailed(root, targetText, false, false)
             root.recycle()
-            if (result) return true
+            if (result != null) return result
         }
-        return false
+        return mapOf("success" to false)
     }
 
-    private fun findAndClickNode(
+    private fun findAndClickNodeDetailed(
         node: AccessibilityNodeInfo,
         targetText: String,
         exactOnly: Boolean,
         skipEditable: Boolean
-    ): Boolean {
+    ): Map<String, Any?>? {
         val text = node.text?.toString() ?: ""
         val desc = node.contentDescription?.toString() ?: ""
 
@@ -483,39 +665,72 @@ class AgentAccessibilityService : AccessibilityService() {
             !(targetText.equals("send", ignoreCase = true) && isVoiceControl)
         val matches = if (exactOnly) exactMatch else containsMatch
 
-        if (matches && (!skipEditable || !node.isEditable) && clickNodeOrParent(node)) {
-            return true
+        if (matches && (!skipEditable || !node.isEditable)) {
+            val clickResult = clickNodeOrParentDetailed(node)
+            if (clickResult != null) return clickResult
         }
 
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            if (findAndClickNode(child, targetText, exactOnly, skipEditable)) {
-                child.recycle()
-                return true
-            }
+            val childResult = findAndClickNodeDetailed(child, targetText, exactOnly, skipEditable)
             child.recycle()
+            if (childResult != null) return childResult
         }
-        return false
+        return null
+    }
+
+    private fun clickNodeOrParentDetailed(node: AccessibilityNodeInfo): Map<String, Any?>? {
+        val targetRect = Rect()
+        node.getBoundsInScreen(targetRect)
+
+        var current: AccessibilityNodeInfo? = AccessibilityNodeInfo.obtain(node)
+        var clickTarget: AccessibilityNodeInfo? = null
+        while (current != null) {
+            if (current.isClickable) {
+                clickTarget = current
+                break
+            }
+            val parent = current.parent
+            current.recycle()
+            current = parent
+        }
+
+        if (clickTarget != null) {
+            val clickedRect = Rect()
+            clickTarget.getBoundsInScreen(clickedRect)
+            markAgentAction()
+            val ok = clickTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            clickTarget.recycle()
+            if (ok) {
+                val anchor = if (!targetRect.isEmpty) targetRect else clickedRect
+                return mapOf(
+                    "success" to true,
+                    "target_bounds" to if (!targetRect.isEmpty) rectToList(targetRect) else null,
+                    "clicked_bounds" to if (!clickedRect.isEmpty) rectToList(clickedRect) else null,
+                    "tap_x" to if (!anchor.isEmpty) anchor.centerX().toDouble() else null,
+                    "tap_y" to if (!anchor.isEmpty) anchor.centerY().toDouble() else null
+                )
+            }
+        }
+
+        if (!targetRect.isEmpty) {
+            val cx = targetRect.centerX().toFloat()
+            val cy = targetRect.centerY().toFloat()
+            if (clickAtCoordinates(cx, cy)) {
+                return mapOf(
+                    "success" to true,
+                    "target_bounds" to rectToList(targetRect),
+                    "clicked_bounds" to null,
+                    "tap_x" to cx.toDouble(),
+                    "tap_y" to cy.toDouble()
+                )
+            }
+        }
+        return null
     }
 
     private fun clickNodeOrParent(node: AccessibilityNodeInfo): Boolean {
-        var clickTarget: AccessibilityNodeInfo? = node
-        while (clickTarget != null && !clickTarget.isClickable) {
-            clickTarget = clickTarget.parent
-        }
-        if (clickTarget != null) {
-            markAgentAction()
-            if (clickTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                return true
-            }
-        }
-
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        return !rect.isEmpty && clickAtCoordinates(
-            rect.centerX().toFloat(),
-            rect.centerY().toFloat()
-        )
+        return clickNodeOrParentDetailed(node) != null
     }
 
     /** Click at specific coordinates using gesture */
@@ -530,6 +745,10 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     fun typeText(text: String, fieldHint: String? = null): Boolean {
+        return typeTextDetailed(text, fieldHint)["success"] == true
+    }
+
+    fun typeTextDetailed(text: String, fieldHint: String? = null): Map<String, Any?> {
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
@@ -549,34 +768,64 @@ class AgentAccessibilityService : AccessibilityService() {
             } else {
                 null
             }
-            if (hintedNode != null && trySetTextOnNode(hintedNode, args)) {
+            if (hintedNode != null) {
+                val rect = Rect()
+                hintedNode.getBoundsInScreen(rect)
+                val ok = trySetTextOnNode(hintedNode, args)
                 root.recycle()
-                return true
+                if (ok) {
+                    return mapOf(
+                        "success" to true,
+                        "target_bounds" to if (!rect.isEmpty) rectToList(rect) else null,
+                        "clicked_bounds" to null,
+                        "tap_x" to if (!rect.isEmpty) rect.centerX().toDouble() else null,
+                        "tap_y" to if (!rect.isEmpty) rect.centerY().toDouble() else null
+                    )
+                }
             }
 
             // 2. Otherwise prefer the currently focused input field in this window.
             val focusedNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             if (focusedNode != null) {
+                val rect = Rect()
+                focusedNode.getBoundsInScreen(rect)
                 val ok = focusedNode.isEditable &&
                     focusedNode.isVisibleToUser &&
                     trySetTextOnNode(focusedNode, args)
                 focusedNode.recycle()
                 if (ok) {
                     root.recycle()
-                    return true
+                    return mapOf(
+                        "success" to true,
+                        "target_bounds" to if (!rect.isEmpty) rectToList(rect) else null,
+                        "clicked_bounds" to null,
+                        "tap_x" to if (!rect.isEmpty) rect.centerX().toDouble() else null,
+                        "tap_y" to if (!rect.isEmpty) rect.centerY().toDouble() else null
+                    )
                 }
             }
 
             // 3. Fallback: first visible editable node in the window, then any editable.
             val fallbackNode = findEditableNode(root, null, requireVisible = true)
                 ?: findEditableNode(root, null, requireVisible = false)
-            if (fallbackNode != null && trySetTextOnNode(fallbackNode, args)) {
+            if (fallbackNode != null) {
+                val rect = Rect()
+                fallbackNode.getBoundsInScreen(rect)
+                val ok = trySetTextOnNode(fallbackNode, args)
                 root.recycle()
-                return true
+                if (ok) {
+                    return mapOf(
+                        "success" to true,
+                        "target_bounds" to if (!rect.isEmpty) rectToList(rect) else null,
+                        "clicked_bounds" to null,
+                        "tap_x" to if (!rect.isEmpty) rect.centerX().toDouble() else null,
+                        "tap_y" to if (!rect.isEmpty) rect.centerY().toDouble() else null
+                    )
+                }
             }
             root.recycle()
         }
-        return false
+        return mapOf("success" to false)
     }
 
     private fun trySetTextOnNode(node: AccessibilityNodeInfo, args: Bundle): Boolean {

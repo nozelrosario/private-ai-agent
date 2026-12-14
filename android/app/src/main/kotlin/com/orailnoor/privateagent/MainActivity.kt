@@ -924,6 +924,15 @@ class MainActivity : FlutterActivity() {
                             }
                         }
 
+                        "dumpScreenWithMeta" -> {
+                            val service = AgentAccessibilityService.instance
+                            if (service == null) {
+                                result.error("SERVICE_NOT_RUNNING", "Accessibility service is not running", null)
+                            } else {
+                                result.success(service.dumpScreenWithMeta())
+                            }
+                        }
+
                         "takeScreenshot" -> {
                             val service = AgentAccessibilityService.instance
                             if (service == null) {
@@ -943,6 +952,19 @@ class MainActivity : FlutterActivity() {
                             }
                         }
 
+                        "takeThumbnailScreenshot" -> {
+                            val service = AgentAccessibilityService.instance
+                            if (service == null || android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) {
+                                result.success(null)
+                            } else {
+                                val maxWidthPx = call.argument<Number>("maxWidthPx")?.toInt() ?: 480
+                                val quality = call.argument<Number>("quality")?.toInt() ?: 50
+                                service.takeThumbnailScreenshot(maxWidthPx, quality) { payload ->
+                                    result.success(payload)
+                                }
+                            }
+                        }
+
                         "clickByText" -> {
                             val text = call.argument<String>("text") ?: ""
                             val service = AgentAccessibilityService.instance
@@ -950,6 +972,16 @@ class MainActivity : FlutterActivity() {
                                 result.error("SERVICE_NOT_RUNNING", "Accessibility service is not running", null)
                             } else {
                                 result.success(service.clickByText(text))
+                            }
+                        }
+
+                        "clickByTextDetailed" -> {
+                            val text = call.argument<String>("text") ?: ""
+                            val service = AgentAccessibilityService.instance
+                            if (service == null) {
+                                result.error("SERVICE_NOT_RUNNING", "Accessibility service is not running", null)
+                            } else {
+                                result.success(service.clickByTextDetailed(text))
                             }
                         }
 
@@ -972,6 +1004,17 @@ class MainActivity : FlutterActivity() {
                                 result.error("SERVICE_NOT_RUNNING", "Accessibility service is not running", null)
                             } else {
                                 result.success(service.typeText(text, hint))
+                            }
+                        }
+
+                        "typeTextDetailed" -> {
+                            val text = call.argument<String>("text") ?: ""
+                            val hint = call.argument<String>("fieldHint")
+                            val service = AgentAccessibilityService.instance
+                            if (service == null) {
+                                result.error("SERVICE_NOT_RUNNING", "Accessibility service is not running", null)
+                            } else {
+                                result.success(service.typeTextDetailed(text, hint))
                             }
                         }
 

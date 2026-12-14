@@ -9,7 +9,7 @@ Welcome to the **PrivateAgent** Knowledge Base. This documentation serves as the
 1. **[Master Technical Knowledge Base](docs/KNOWLEDGE_BASE.md)**
    - System Overview & Core Philosophy
    - Complete File-by-File Inventory (`lib/`, `android/`, `local_plugins/`, `test/`)
-   - Subsystem Deep-Dives (Accessibility, Headless Engine & Routine Closure, LLM JSON Repair, Skill Memory, Recovery Engine, LLM Composer & Evaluation Workbench, Auto-Select Persona Routing, 3-Tier Persona Memory, Multi-Trigger Routines & Global Priority Sequencing, Barrier-Safe Priority/FIFO Queue with HITL Suspend/Yield & Floating Stop Pill, Agentic HITL Channels, Telegram Ecosystem, Transfer Hub, Dual-Channel Signing, Unified Native Phone/Hardware/Scoped File Tools & Origin-Channel Delivery)
+   - Subsystem Deep-Dives (Accessibility, Headless Engine & Routine Closure, LLM JSON Repair, Skill Memory, Recovery Engine, LLM Composer & 4-Tab Evaluation Workbench w/ Golden Regression Suite, Auto-Select Persona Routing, 3-Tier Persona Memory, Multi-Trigger Routines & Global Priority Sequencing, Barrier-Safe Priority/FIFO Queue with HITL Suspend/Yield & Floating Stop Pill, Agentic HITL Channels, Telegram Ecosystem, Transfer Hub, Dual-Channel Signing, Unified Native Phone/Hardware/Scoped File Tools & Origin-Channel Delivery, Opt-In Visual Step Snapshots & Bounds Inspector)
    - Native `MethodChannel` & `EventChannel` Reference
    - On-Device Storage Locations & File Formats
 2. **[Architecture & Workflow Diagrams](docs/ARCHITECTURE_DIAGRAMS.md)**
@@ -23,6 +23,7 @@ Welcome to the **PrivateAgent** Knowledge Base. This documentation serves as the
    - Agentic Human-in-the-Loop (`ask_human` & `notify_user`) Origin-Aware Routing Flow
    - Dual-Channel CI/CD Build & Signing Pipeline
    - Native Device/File Tools (`AgentToolRegistry`) & Origin-Channel Media Delivery (#34)
+   - Opt-In Visual Step Snapshots & Local Golden Regression Suite (#37)
 3. **[CI/CD & Dual-Channel Release Guide](docs/CI_CD_RELEASE_GUIDE.md)**
    - Dual-Channel Product Flavors (`stable` vs `beta`) & Side-by-Side Coexistence
    - Automatic & Manual (`workflow_dispatch`) Build Triggers
@@ -35,6 +36,8 @@ Welcome to the **PrivateAgent** Knowledge Base. This documentation serves as the
    - [Task Cancellation & Serialized FIFO Queue (#10)](docs/ISSUE_10_STOP_AND_QUEUE_PLAN.md)
    - [Scalable Event-Driven & Multi-Trigger Routine System (#14)](docs/ISSUE_14_SCALABLE_TRIGGERS_PLAN.md)
    - [Unified Native Phone, Hardware & Scoped File System Tools + Origin Delivery (#34)](docs/ISSUE_34_DEVICE_TOOLS_AND_DELIVERY_PLAN.md)
+   - [Visual Step Thumbnails, Bounds Inspector & Local Golden Regression Suite (#37)](docs/ISSUE_37_VISUAL_SNAPSHOTS_AND_GOLDEN_SUITE_PLAN.md)
+   - [Issue #37 EGM Review Decisions & Architectural Notes](docs/ISSUE_37_REVIEW_NOTES.md)
 
 ---
 
@@ -121,24 +124,27 @@ private-ai-agent/
 │   ├── TELEGRAM_ECOSYSTEM_PLAN.md           # Issue #6 specification
 │   ├── ISSUE_10_STOP_AND_QUEUE_PLAN.md      # Issue #10 specification
 │   ├── ISSUE_14_SCALABLE_TRIGGERS_PLAN.md   # Issue #14 specification
-│   └── ISSUE_34_DEVICE_TOOLS_AND_DELIVERY_PLAN.md # Issue #34 specification
+│   ├── ISSUE_34_DEVICE_TOOLS_AND_DELIVERY_PLAN.md # Issue #34 specification
+│   ├── ISSUE_37_VISUAL_SNAPSHOTS_AND_GOLDEN_SUITE_PLAN.md # Issue #37 architecture & implementation plan
+│   └── ISSUE_37_REVIEW_NOTES.md             # Issue #37 EGM review notes & rejected alternatives
 ├── lib/
 │   ├── main.dart                            # App & overlay entrypoints, theme & AgentRuntimeService boot
 │   ├── overlay_main.dart                    # Floating overlay isolate UI & task runner
 │   ├── config/
 │   │   ├── feature_flags.dart               # Compile-time toggles (floatingOverlayEnabled)
 │   │   └── flavor_config.dart               # Runtime stable/beta package & label resolution
-│   ├── models/                              # 12 data models (Actions, Tools/Origin, Personas, Skills, HITL, Memory, Triggers, Bundles)
-│   ├── screens/                             # 12 UI screens (Home, Onboarding, Settings + SAF, About, Hub, Studios, Workbench, etc.)
-│   ├── services/                            # 37 services (AI, AgentToolRegistry, DeviceTools, HardwareSettings, Queue, HITL, Memory, Telegram, etc.)
+│   ├── models/                              # 13 data models (Actions, Tools/Origin, Personas, Skills, Golden Tests, HITL, Memory, Triggers, Bundles)
+│   ├── screens/                             # 12 UI screens (Home, Onboarding, Settings + SAF/Snapshots, About, Hub, Studios, 4-tab Workbench, History Inspector, etc.)
+│   ├── services/                            # 41 services (AI, AgentToolRegistry, SnapshotSettings/TaskSnapshot, GoldenTest/Evaluation, Prompts, DeviceTools, Queue, HITL, Memory, Telegram, etc.)
 │   ├── utils/
 │   │   └── json_helpers.dart                # Defensive type coercion for LLM/persisted JSON
 │   └── widgets/
 │       ├── ai_composer_sheet.dart           # Conversational LLM Skill/Persona Composer modal
 │       ├── compact_hub_ui.dart              # Responsive compact cards, steppers, pills & action footers
+│       ├── installed_app_picker_dialog.dart # Shared searchable multi-app & manual package selector
 │       └── message_bubble.dart              # Markdown chat bubbles with persona badge & media attachments
 ├── local_plugins/                           # Vendored flutter_overlay_window & agent_native scaffold
-├── test/                                    # 14 unit & widget test suites (169 tests)
+├── test/                                    # 16 unit & widget test suites (187 tests)
 └── pubspec.yaml                             # App version (1.2.0+2034), Dart SDK ^3.10.3 & dependencies
 ```
 

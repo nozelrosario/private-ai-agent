@@ -13,6 +13,8 @@ import 'package:private_agent/services/device_tools_service.dart';
 import 'package:private_agent/services/hardware_settings_service.dart';
 import 'package:private_agent/services/hitl_settings_service.dart';
 import 'package:private_agent/services/persona_service.dart';
+import 'package:private_agent/services/snapshot_settings_service.dart';
+import 'package:private_agent/services/task_snapshot_service.dart';
 import 'package:private_agent/services/telegram_service.dart';
 
 void main() {
@@ -296,6 +298,64 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(HardwareSettingsService().allowBackgroundCamera, isFalse);
+      },
+    );
+
+    testWidgets(
+      'Visual Step Snapshots card renders without ListView, toggles mode, and confirms clear',
+      (tester) async {
+        SnapshotSettingsService().configureForTest(
+          captureMode: SnapshotCaptureMode.off,
+          retentionDays: 7,
+          maxMb: 50,
+          skipDiskIo: false,
+        );
+        TaskSnapshotService().configureForTest(skipDiskIo: true);
+
+        await tester.pumpWidget(buildTestSettingsScreen());
+        await tester.pumpAndSettle();
+
+        expect(find.byType(ListView), findsNothing);
+        final scrollViewFinder = find.byType(SingleChildScrollView);
+        final scrollView =
+            tester.widget<SingleChildScrollView>(scrollViewFinder);
+        final controller = scrollView.controller!;
+
+        for (var i = 0;
+            i < 30 &&
+                find.text('Fail & HITL').hitTestable().evaluate().isEmpty &&
+                controller.position.pixels < controller.position.maxScrollExtent;
+            i++) {
+          await tester.drag(scrollViewFinder, const Offset(0, -350));
+          await tester.pumpAndSettle();
+        }
+
+        expect(find.byType(ListView), findsNothing);
+        expect(find.text('Visual Step Snapshots'), findsOneWidget);
+        expect(find.text('Fail & HITL').hitTestable(), findsOneWidget);
+
+        await tester.tap(find.text('Fail & HITL'));
+        await tester.pumpAndSettle();
+        expect(
+          SnapshotSettingsService().captureMode,
+          SnapshotCaptureMode.failuresAndHitl,
+        );
+
+        for (var i = 0;
+            i < 10 &&
+                find.text('Clear Snapshots').hitTestable().evaluate().isEmpty &&
+                controller.position.pixels < controller.position.maxScrollExtent;
+            i++) {
+          await tester.drag(scrollViewFinder, const Offset(0, -250));
+          await tester.pumpAndSettle();
+        }
+
+        await tester.tap(find.text('Clear Snapshots'));
+        await tester.pumpAndSettle();
+        expect(find.text('Clear Visual Snapshots'), findsOneWidget);
+        await tester.tap(find.text('Clear'));
+        await tester.pumpAndSettle();
+        expect(find.text('Visual step snapshots cleared.'), findsOneWidget);
       },
     );
   });
