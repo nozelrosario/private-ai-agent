@@ -195,7 +195,7 @@ flowchart TD
 - `local_plugins/agent_native/`: Unused standalone plugin scaffold.
 
 ### 3.9 Automated Test Suite (`test/`)
-16 test files covering unit and widget verification across all subsystems:
+16 test files totaling 187 unit and widget tests across all subsystems:
 - `test/about_screen_test.dart`: `AboutScreen` summary card, live `getAppVersionInfo` display, repository docs/releases links, and credits attribution.
 - `test/ai_service_test.dart`: String-aware `extractJsonObject()`, syntax/truncation/unquoted-string JSON repair, structured JSON retry, and `filterNvidiaFreeModels()`.
 - `test/autonomous_routines_test.dart`: `AutonomousRoutine` / `RoutineSchedule` serialization, 5-level `RoutineTelegramNotifyLevel`, extended guardrails (`1–100` steps / `1–60m`), neutral `hitl_timeout`, global `reorderRoutines()` persistence/reload, paused rank retention, deletion compaction, concurrent add/delete reconciliation, `applyImportedRoutines()` overwrite/append placement, `RoutineLedgerEntry` FNV-1a hashing, and `TaskHistoryLogger` trace formatting.

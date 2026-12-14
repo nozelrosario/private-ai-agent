@@ -12,7 +12,7 @@
   - [1. Unified Auto-Select Persona Routing](#1-unified-auto-select-persona-routing)
   - [2. 3-Tier Persona Memory & Guardrails](#2-3-tier-persona-memory--guardrails)
   - [3. Custom Skills, Composable Recipes, Teach Mode & AI Composer](#3-custom-skills-composable-recipes-teach-mode--ai-composer)
-  - [4. Evaluation Workbench (Diff, Dry-Run & Live Sandbox)](#4-evaluation-workbench-diff-dry-run--live-sandbox)
+  - [4. Evaluation Workbench (Diff, Dry-Run, Regression & Live Sandbox)](#4-evaluation-workbench-diff-dry-run-regression--live-sandbox)
   - [5. Autonomous Routines & Scalable Multi-Trigger System](#5-autonomous-routines--scalable-multi-trigger-system)
   - [6. Unified Priority & FIFO Queue, HITL Suspend & Yield & Emergency Stop](#6-unified-priority--fifo-queue-hitl-suspend--yield--emergency-stop)
   - [7. Agentic Human-in-the-Loop (HITL) Tools & Channel Routing](#7-agentic-human-in-the-loop-hitl-tools--channel-routing)
@@ -48,7 +48,8 @@ PrivateAgent operates on a **Perception → Cognition → Action** feedback loop
 - **3-Tier Stateful Persona Memory:** Per-persona Core Facts, Contact/Entity Profiles, and Episodic Execution Logs retrieved dynamically against live screen content and consolidated via periodic LLM condensation.
 - **Custom Skills & Composable Sub-Skills:** Build deterministic SOP recipes with dynamic `{placeholders}`, selective `requires_confirmation` safety gates, and nested `use_skill` composition.
 - **AI Skill & Persona Composer:** Generate new skills/personas or enhance existing ones from plain English, with duplicate warnings, isolated draft staging, and 1-step rollback.
-- **Evaluation Workbench:** Inspect field/step diffs, run parameter extraction dry-runs, and execute live on-device sandbox tests without polluting live memory or settings.
+- **Evaluation Workbench & Local Golden Regression Suite:** Inspect field/step diffs, run parameter extraction dry-runs, validate changes against local frozen-screen golden fixtures (`golden_tests.json`, never exported) via zero-HTTP deterministic checks plus optional single-step LLM verification with a soft pre-save warning gate, and execute live on-device sandbox tests without polluting live memory or settings.
+- **Opt-In Visual Step Snapshots & Bounds Inspector:** Disabled (`Off`) by default to eliminate background screenshot overhead and unwanted captures; when enabled (`Failures & HITL` or `Every Step`), captures downscaled cache-only thumbnails (`480px` JPEG, retention `1–90` days, `10–500` MB FIFO cap, excluded apps, automatic password/`sensitive: true` suppression) and renders zoomable vector bounding-box overlays in `TaskHistoryScreen` with 1-tap **"Save Step as Golden Case"**.
 - **Teach Mode (by Demonstration):** Capture real taps and scrolls via Android Accessibility events (`TYPE_VIEW_CLICKED`, `TYPE_VIEW_SCROLLED`) into editable skill drafts.
 - **Agentic Human-in-the-Loop (HITL) Tools (`ask_human` & `notify_user`):** Lets the LLM pause on genuine ambiguity, missing 2FA/OTP details, or risky actions (`confirm`, `choice`, or free `text` input with optional screenshots and `sensitive: true` log/memory redaction) or emit non-blocking `notify_user` progress updates—automatically routed **In-App** for local runs or to **Telegram** for remote and background routine runs.
 - **Autonomous Routines, Global Priority & Scalable Multi-Trigger Engine:** Combine time schedules (`time_interval`, `time_daily`) with event triggers (`new_notification`, `new_sms`, `incoming_call`, `boot_completed`), global `#1..#N` drag-and-drop sequence priority ordering, `{{trigger.*}}` prompt templates, cooldowns, active hours, 5-level `RoutineTelegramNotifyLevel` (`Off`, `HITL Only`, `Basic`, `Important`, `Detailed`), lockscreen-aware active-user gating, extended guardrails (`1–100` steps, `1–60` min), FNV-1a anti-looping deduplication, and clean post-run teardown (dismissing the Stop pill, releasing screen keep-awake locks, and returning to the Home screen).
@@ -434,6 +435,7 @@ You can run PrivateAgent **100% free** using NVIDIA NIM's free catalog, Groq's f
    - In **Settings → 24/7 Background Service & Power**, enable **24/7 Background Listener**, grant **Battery Optimization Exemption**, and check **Alarms & Reminders** / **Full Screen Intent** (Android 14+).
    - Trigger and native-tool permissions (**Camera**, **Photos & Media**, **Audio Files**, **Location**, **Notification Access**, **Receive SMS**, **Phone State**, **Call Log**, **Contacts**, **Do Not Disturb Policy**) can be granted during Onboarding, in **Settings → App Permissions**, or lazily when configuring triggers.
    - In **Settings → Device Access & Storage (SAF)**, toggle background automated access for **Camera / Microphone / Location** and optionally approve persistent folders (`saf://`) via Android's Storage Access Framework.
+   - *(Optional)* In **Settings → Visual Step Snapshots**, opt in from **Off** (default) to **Fail & HITL** or **Every Step**, adjust retention (`1–90d`) and cache limits (`10–500 MB`), or exclude sensitive apps alongside **Settings → Debug Prompt & Skill Trace** (which also enables bounded redacted `screen_dump_snapshot` captures).
 5. **(Optional) Telegram Remote Control:**
    - Create a bot via `@BotFather`, paste the token in **Settings → Telegram Remote Access**, toggle **Enable Telegram Bot**, and optionally configure **Auto-Proceed After Persona Timeout**, **HITL Response Timeout (ask_human)**, **Allow HITL Screenshots**, and **Attach Screenshot After Telegram Tasks**.
 
@@ -450,7 +452,7 @@ Android 13+ blocks Accessibility access for manually installed APKs by default:
 
 - **[Knowledge Base Index](KNOWLEDGE_BASE.md)** — Quick project overview, architecture map, and release cheatsheet.
 - **[Master Technical Knowledge Base](docs/KNOWLEDGE_BASE.md)** — Complete file-by-file inventory, subsystem deep-dives, MethodChannel/EventChannel API reference, and storage schemas.
-- **[Architecture & Workflow Diagrams](docs/ARCHITECTURE_DIAGRAMS.md)** — Mermaid diagrams for system architecture, cognitive loop, Telegram ecosystem, multi-trigger routines, 3-tier memory, composer/workbench, priority & FIFO queue/stop, HITL origin routing, and CI/CD.
+- **[Architecture & Workflow Diagrams](docs/ARCHITECTURE_DIAGRAMS.md)** — Mermaid diagrams for system architecture, cognitive loop, Telegram ecosystem, multi-trigger routines, 3-tier memory, composer/workbench, priority & FIFO queue/stop, HITL origin routing, CI/CD, native device tools (#34), and Visual Step Snapshots + Golden Regression Suite (#37).
 - **[CI/CD & Dual-Channel Release Guide](docs/CI_CD_RELEASE_GUIDE.md)** — Product flavors, keystore signing, GitHub Actions pipeline, and upgrade guidance.
 - **Feature Design Specifications:**
   - [Autonomous Routines & Scheduler](docs/AUTONOMOUS_ROUTINES_PLAN.md)
@@ -459,6 +461,8 @@ Android 13+ blocks Accessibility access for manually installed APKs by default:
   - [Task Cancellation & Unified FIFO Queue](docs/ISSUE_10_STOP_AND_QUEUE_PLAN.md)
   - [Scalable Multi-Trigger Routine System](docs/ISSUE_14_SCALABLE_TRIGGERS_PLAN.md)
   - [Unified Native Phone, Hardware & Scoped File Tools + Origin Delivery (#34)](docs/ISSUE_34_DEVICE_TOOLS_AND_DELIVERY_PLAN.md)
+  - [Visual Step Thumbnails, Bounds Inspector & Local Golden Regression Suite (#37)](docs/ISSUE_37_VISUAL_SNAPSHOTS_AND_GOLDEN_SUITE_PLAN.md)
+  - [Issue #37 EGM Review Decisions & Architectural Notes](docs/ISSUE_37_REVIEW_NOTES.md)
 
 ---
 
@@ -472,20 +476,22 @@ flutter analyze
 flutter test
 ```
 
-Test files (**14 suites, 169 tests**):
+Test files (**16 suites, 187 tests**):
 - `test/about_screen_test.dart` — About screen summary card, live version retrieval, GitHub/docs/releases links, and contributor credits
 - `test/ai_service_test.dart` — String-aware JSON extraction/repair (including unquoted strings/newlines), structured JSON retries, NVIDIA model filtering
 - `test/autonomous_routines_test.dart` — Routine serialization, 5-level `RoutineTelegramNotifyLevel`, extended guardrails (`1–100` steps / `1–60m`), neutral `hitl_timeout`, global `reorderRoutines()` persistence, paused rank retention, deletion compaction, import overwrite/append placement, FNV-1a anti-looping ledger, structured trace logging
 - `test/compact_hub_ui_test.dart` — Compact hub card components, stepper controls, responsive layout primitives, global routine `#rank` badges under filtering, drag-and-drop Reorder sheet, and `RoutineEditorScreen` `Seq #N` rank chip
 - `test/custom_skills_and_personas_test.dart` — `CustomSkill`, `RecipeStep`, expanded `SkillActionTypes` hardware/file/delivery aliases & labels, and `AgentPersona` scoping
 - `test/device_tools_and_channel_delivery_test.dart` — `AgentToolRegistry` prompt generation & dispatch across file/media/camera/audio/torch/telemetry/location/clipboard/comms/OS tools, HITL destructive/overwrite safety gates, `HardwareSettingsService` background gates, Telegram vs In-App vs WhatsApp origin-channel `TaskExecutor` delivery, Accessibility-disabled tool fallback, `SkillMemoryService` skip on dynamic tools, and non-destructive built-in skill/persona upgrade sync
+- `test/golden_regression_test.dart` — `GoldenTestService` draft `resolvedTargetId` normalization & `TransferBundleService` exclusion, cascade deletion on skill/persona delete & reset, zero-HTTP offline deterministic checks (`HttpOverrides` guard), persona heuristic pin bypass, `original == null` & `!isConfigured` verdicts, cancellation, and 360dp 4-tab `EvaluationWorkbenchScreen` + soft pre-save regression warning tests
 - `test/llm_composer_and_transfer_test.dart` — Draft isolation, promotion/rollback, composable sub-skills, LLM composer, Evaluation diffs/dry-runs, TransferBundle v1
 - `test/navigation_back_test.dart` — Android back-button / Flutter route and drawer navigation sync
 - `test/persona_memory_test.dart` — 3-tier memory models, atomic disk persistence, budgeted screen-aware retrieval, reflection, condensation, and bundle replication
 - `test/routine_skills_and_prompt_trace_test.dart` — Scoped routine skills, per-step/total LLM timing, prompt trace diagnostics, HITL prompt gating/redaction, `notify_user` / `ask_human`, and `type_text` wait recovery
 - `test/routine_triggers_test.dart` — Multi-trigger migration, `TriggerRegistry` matchers & `{{trigger.*}}` templating, cooldowns, queue policies, active-user gating, multi-match & buffered alarm priority ordering, `TransferBundle` sequence export/import, notify level UI, `RoutineEditorScreen` widget tests, and criteria-triggered routine teardown (`isBusyBeyondCurrentTask`, Stop overlay hide, Home return, conditional re-lock, queued burst defer, `skip` safety)
-- `test/settings_screen_test.dart` — Settings scroll stability, accessibility status caching, HITL timeout/screenshot persistence, and Device Access & Storage (SAF) card + background hardware toggle tests
+- `test/settings_screen_test.dart` — Settings scroll stability (`ListView` absence), accessibility status caching, HITL timeout/screenshot persistence, Visual Step Snapshots mode & clear controls, and Device Access & Storage (SAF) card + background hardware toggle tests
 - `test/task_queue_and_stop_test.dart` — `TaskQueueService` priority ordering & interactive FIFO barriers, `allowStack` tie-breaking, idle startup burst resolution, live queue reprioritization, Suspend & Yield (`waitingTasks` / `_resumeQueue`), isolated per-run HITL contexts, pre-queue/mid-run cancellation, Stop overlay sync, Queue tab `Seq #N` badges, and `AgentRuntimeService` headless init
+- `test/task_snapshot_service_test.dart` — `SnapshotSettingsService` clamping & `Off` default, `TaskSnapshotService` 3-frame ring buffer, retention/MB pruning & `TaskHistoryLogger` 100-entry `run_id` rollover cleanup, strict `Off` invariants, privacy suppression (`hasVisiblePasswordField`, multi-window `excludedPackages`, `sensitive: true` post-LLM discard, `HitlSettingsService.allowScreenshots == false`), API `< 30` graceful `null`, and `SnapshotBoundsOverlayPainter` / `StepSnapshotPreview` inspector widget tests
 - `test/telegram_ecosystem_test.dart` — `PersonaRouterService`, inline-keyboard confirmation/timeout, concurrent HITL checkpoints & `reply_to_message` routing, screenshot gating, `HITL Only` telemetry filter, chunking, multipart uploads (including `sendAudioFile`, `notifyRoutineMedia`, and live `ActionHandler` attachment deduplication), slash commands, and `final_response` extraction
 
 ---

@@ -367,3 +367,29 @@ flowchart TD
 
     Deliver -->|"Explicit app/recipient (e.g. WhatsApp Alice)"| UIApp["Open External App via UI Automation / Share Intent"]
 ```
+
+---
+
+## 10. Opt-In Visual Step Snapshots & Local Golden Regression Suite (#37)
+
+```mermaid
+flowchart TD
+    Settings["SnapshotSettingsService (Default: Off)"] --> Mode{"Capture Mode"}
+    Mode -->|"Off (Default)"| NoOp["Zero Thumbnail IPC, Zero Detailed Bounds, Zero Buffers/Disk"]
+    Mode -->|"Failures & HITL / Every Step"| PreRead["Single-Pass dumpScreenWithMeta() + Privacy Check"]
+
+    PreRead -->|"Own App / Password / Excluded Pkg / sensitiveValues"| SkipCap["Skip Thumbnail & Clear Stale Step Buffer"]
+    PreRead -->|"Eligible UI Screen"| ThumbIPC["takeThumbnailScreenshot (<=480px JPEG, bg Executor, 1100ms Cooldown)"]
+    ThumbIPC --> RingBuf["TaskSnapshotService (Per-runId 3-Frame Ring Buffer in RAM)"]
+    RingBuf -->|"UI Action"| DetailedBounds["clickByTextDetailed / typeTextDetailed -> Bounds + Tap Point"]
+
+    DetailedBounds --> Outcome{"Post-LLM Step Outcome"}
+    Outcome -->|"ask_human (sensitive: true)"| DiscardRun["Discard Run Buffer & Suppress visual/dump fields"]
+    Outcome -->|"Failure / Terminal Timeout / Allowed HITL / Every Step"| Commit["Commit to cacheDir/task_snapshots/runId/step_n.jpg + Auto-Prune"]
+    Commit --> Inspector["TaskHistoryScreen StepSnapshotPreview (BoxFit.contain CustomPainter + Zoom)"]
+
+    Inspector -->|"Save Step as Golden Case"| GoldenStore["GoldenTestService (Local golden_tests.json, excluded from TransferBundle)"]
+    GoldenStore --> Workbench["EvaluationWorkbenchScreen (4-Tab Regression + Pre-Save Warning)"]
+    Workbench --> Offline["Offline Deterministic Pass (0 HTTP Calls, Router/Expansion/Gates)"]
+    Workbench --> OptLlm["Optional LLM Single-Step Decision Pass (Read-Only Memory, Cancellation)"]
+```
