@@ -213,8 +213,16 @@ class McpClientService {
 
   static Never _throwMappedTransportError(
     McpServerConfig server,
-    Object error,
-  ) {
+    Object error, {
+    McpCancelToken? cancelToken,
+  }) {
+    if (cancelToken != null && cancelToken.isCancelled) {
+      throw McpClientException(
+        serverSlug: server.slug,
+        kind: McpErrorKind.cancelled,
+        message: cancelToken.reason ?? 'MCP operation cancelled.',
+      );
+    }
     if (error is McpClientException) throw error;
     final cleanMsg = McpSecretRedactor.scrubText(error.toString());
     if (error is TimeoutException) {
@@ -340,7 +348,7 @@ class McpClientService {
         client.close(force: true);
       } catch (_) {}
       cancelToken?.removeListener(onCancel);
-      _throwMappedTransportError(server, e);
+      _throwMappedTransportError(server, e, cancelToken: cancelToken);
     }
   }
 
@@ -1011,7 +1019,7 @@ class McpClientService {
     try {
       return await action(session);
     } catch (e) {
-      _throwMappedTransportError(server, e);
+      _throwMappedTransportError(server, e, cancelToken: cancelToken);
     } finally {
       await _closeSession(session);
     }
