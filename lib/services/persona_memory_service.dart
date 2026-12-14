@@ -8,6 +8,7 @@ import '../models/agent_persona.dart';
 import '../models/persona_memory.dart';
 import '../utils/json_helpers.dart';
 import 'ai_service.dart';
+import 'mcp_auth_provider.dart';
 
 class PersonaMemoryService {
   static final PersonaMemoryService _instance =
@@ -432,6 +433,18 @@ class PersonaMemoryService {
         : rendered;
   }
 
+  static dynamic _scrubMemoryValue(dynamic value) {
+    if (value is String) return McpSecretRedactor.scrubText(value);
+    if (value is List) return value.map(_scrubMemoryValue).toList();
+    if (value is Map) {
+      return {
+        for (final entry in value.entries)
+          entry.key.toString(): _scrubMemoryValue(entry.value),
+      };
+    }
+    return value;
+  }
+
   /// Selectively captures and learns from an execution using buffered observations.
   Future<void> recordExecution({
     required AgentPersona persona,
@@ -444,12 +457,19 @@ class PersonaMemoryService {
     bool triggerAutoCondense = true,
   }) async {
     if (!persona.memoryConfig.enabled) return;
+    final safeGoalOrQuery = McpSecretRedactor.scrubText(goalOrQuery);
+    final safeFinalReply =
+        finalReply != null ? McpSecretRedactor.scrubText(finalReply) : null;
+    final safeObservations = observations
+        .map((obs) => Map<String, dynamic>.from(_scrubMemoryValue(obs) as Map))
+        .toList();
+
     if (_shouldSkipExecution(
       source: source,
-      goalOrQuery: goalOrQuery,
+      goalOrQuery: safeGoalOrQuery,
       outcome: outcome,
-      finalReply: finalReply,
-      observations: observations,
+      finalReply: safeFinalReply,
+      observations: safeObservations,
     )) {
       return;
     }
@@ -459,19 +479,23 @@ class PersonaMemoryService {
     Map<String, dynamic>? extracted;
     if (aiService.isConfigured) {
       try {
-        extracted = await _runReflectionLlm(
+        final rawExtracted = await _runReflectionLlm(
           persona: persona,
           currentState: currentSnapshot,
           aiService: aiService,
           source: source,
-          goalOrQuery: goalOrQuery,
+          goalOrQuery: safeGoalOrQuery,
           outcome: outcome,
-          finalReply: finalReply,
-          observations: observations,
+          finalReply: safeFinalReply,
+          observations: safeObservations,
         );
+        if (rawExtracted != null) {
+          extracted =
+              Map<String, dynamic>.from(_scrubMemoryValue(rawExtracted) as Map);
+        }
       } catch (e) {
         developer.log(
-          'Persona memory reflection fallback ($source): $e',
+          'Persona memory reflection fallback ($source): ${McpSecretRedactor.scrubText(e.toString())}',
           name: 'PersonaMemoryService',
         );
       }
@@ -492,9 +516,9 @@ class PersonaMemoryService {
         _applyReflectionPayload(
           extracted: extracted,
           source: source,
-          goalOrQuery: goalOrQuery,
+          goalOrQuery: safeGoalOrQuery,
           outcome: outcome,
-          finalReply: finalReply,
+          finalReply: safeFinalReply,
           facts: facts,
           profiles: profiles,
           episodes: episodes,
@@ -502,10 +526,10 @@ class PersonaMemoryService {
       } else {
         _appendDeterministicEpisode(
           source: source,
-          goalOrQuery: goalOrQuery,
+          goalOrQuery: safeGoalOrQuery,
           outcome: outcome,
-          finalReply: finalReply,
-          observations: observations,
+          finalReply: safeFinalReply,
+          observations: safeObservations,
           episodes: episodes,
         );
       }

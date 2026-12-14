@@ -1,13 +1,18 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
+import '../models/agent_persona.dart';
 import '../models/agent_tool.dart';
+import '../models/mcp_server.dart';
 import 'alarm_service.dart';
 import 'app_launcher_service.dart';
 import 'communication_service.dart';
 import 'contacts_service.dart';
 import 'device_tools_service.dart';
 import 'hardware_settings_service.dart';
+import 'mcp_auth_provider.dart';
+import 'mcp_client_service.dart';
+import 'mcp_server_service.dart';
 import 'screen_automation_service.dart';
 import 'shizuku_service.dart';
 import 'system_control_service.dart';
@@ -28,6 +33,8 @@ class AgentToolRegistry {
   final SystemControlService _systemControl;
   final ShizukuService _shizuku;
   final HardwareSettingsService _hardwareSettings;
+  final McpServerService _mcpServers;
+  final McpClientService _mcpClient;
 
   AgentToolRegistry({
     DeviceToolsService? deviceTools,
@@ -39,6 +46,8 @@ class AgentToolRegistry {
     SystemControlService? systemControl,
     ShizukuService? shizuku,
     HardwareSettingsService? hardwareSettings,
+    McpServerService? mcpServers,
+    McpClientService? mcpClient,
   })  : _deviceTools = deviceTools ?? DeviceToolsService(),
         _screenAutomation = screenAutomation ?? ScreenAutomationService(),
         _appLauncher = appLauncher ?? AppLauncherService(),
@@ -47,7 +56,12 @@ class AgentToolRegistry {
         _alarm = alarm ?? AlarmService(),
         _systemControl = systemControl ?? SystemControlService(),
         _shizuku = shizuku ?? ShizukuService(),
-        _hardwareSettings = hardwareSettings ?? HardwareSettingsService();
+        _hardwareSettings = hardwareSettings ?? HardwareSettingsService(),
+        _mcpServers = mcpServers ?? McpServerService(),
+        _mcpClient = mcpClient ??
+            McpClientService(
+              authProvider: (mcpServers ?? McpServerService()).createAuthProvider(),
+            );
 
   static const List<AgentToolDefinition> definitions = [
     // ─── File System & Media ─────────────────────────────────────────────
@@ -260,11 +274,17 @@ class AgentToolRegistry {
     'send_media',
   };
 
-  static bool supportsTool(String action) =>
-      _supportedToolNames.contains(action.trim());
+  static bool supportsTool(String action) {
+    final trimmed = action.trim();
+    return _supportedToolNames.contains(trimmed) ||
+        McpServerService.isMcpToolAction(trimmed);
+  }
 
-  static bool isDynamicTool(String action) =>
-      _dynamicToolNames.contains(action.trim());
+  static bool isDynamicTool(String action) {
+    final trimmed = action.trim();
+    return _dynamicToolNames.contains(trimmed) ||
+        McpServerService.isMcpToolAction(trimmed);
+  }
 
   static String normalizeToolName(String action) {
     final trimmed = action.trim();
@@ -281,7 +301,10 @@ CHANNEL DELIVERY RULES:
 - NEVER open Android's system Share Sheet or pick WhatsApp contacts when the user simply asked you to share with them.''';
   }
 
-  String buildTaskLoopToolsPrompt({TaskOriginContext? origin}) {
+  String buildTaskLoopToolsPrompt({
+    TaskOriginContext? origin,
+    AgentPersona? persona,
+  }) {
     final buf = StringBuffer();
     if (origin != null) {
       buf.writeln(buildOriginDirective(origin));
@@ -297,12 +320,119 @@ CHANNEL DELIVERY RULES:
       }
       buf.writeln(def.toPromptLine());
     }
+    final mcpSection = _buildMcpToolsPromptSection(
+      origin: origin ?? TaskOriginContext.homeChat(),
+      persona: persona,
+    );
+    if (mcpSection.isNotEmpty) {
+      buf.writeln();
+      buf.writeln(mcpSection);
+    }
     buf.writeln(
       '\nTool Usage Guidance:\n'
       '- Prefer direct native tools (`take_photo`, `list_files`, `read_file`, `write_file`, `query_media`, `deliver_media`, `get_device_status`, `read_notifications`, `read_sms`, `get_location`, `toggle_flashlight`, etc.) instead of fragile UI tapping whenever a native tool covers the request.\n'
       '- Immediately after `take_photo`, `record_audio`, or `take_screenshot`, call `deliver_media` with `{"path": "latest_capture"}` to send it back to the user on ${origin?.channelLabel ?? "the current channel"}.\n'
       '- If `take_photo` fails with PERMISSION_DENIED or hardware restriction, you may fall back to `open_app` ("Camera"), snap the shutter, then call `query_media` (`media_type="photo"`, `latest=true`) + `deliver_media`.',
     );
+    return buf.toString().trim();
+  }
+
+  static String formatCompactMcpSchema(Map<String, dynamic> inputSchema) {
+    final rawProps = inputSchema['properties'];
+    if (rawProps is! Map || rawProps.isEmpty) {
+      return '{}';
+    }
+    final props = Map<String, dynamic>.from(rawProps);
+    final rawReq = inputSchema['required'];
+    final reqSet = rawReq is List
+        ? rawReq.map((e) => e.toString()).toSet()
+        : const <String>{};
+
+    final orderedKeys = <String>[
+      for (final k in props.keys)
+        if (reqSet.contains(k.toString())) k.toString(),
+      for (final k in props.keys)
+        if (!reqSet.contains(k.toString())) k.toString(),
+    ];
+
+    const maxProps = 6;
+    final shown = orderedKeys.take(maxProps).toList();
+    final parts = <String>[];
+    for (final key in shown) {
+      final isReq = reqSet.contains(key);
+      final rawSpec = props[key];
+      var typeLabel = 'any';
+      if (rawSpec is Map) {
+        final enumList = rawSpec['enum'];
+        if (enumList is List && enumList.isNotEmpty) {
+          final preview = enumList.take(4).map((e) => e.toString()).join('|');
+          final suffix = enumList.length > 4 ? '|...' : '';
+          typeLabel = 'enum($preview$suffix)';
+        } else if (rawSpec['type'] != null) {
+          typeLabel = rawSpec['type'].toString();
+        }
+      }
+      parts.add('"$key${isReq ? '' : '?'}": "$typeLabel"');
+    }
+    if (orderedKeys.length > maxProps) {
+      parts.add('"...": "+${orderedKeys.length - maxProps} more"');
+    }
+    return '{${parts.join(', ')}}';
+  }
+
+  String _buildMcpToolsPromptSection({
+    required TaskOriginContext origin,
+    AgentPersona? persona,
+  }) {
+    if (!_mcpServers.mcpEnabled) return '';
+    final eligible = _mcpServers.eligibleTools(persona: persona, origin: origin);
+    final hasResources =
+        _mcpServers.hasEligibleResources(persona: persona, origin: origin);
+    final hasPrompts =
+        _mcpServers.hasEligiblePrompts(persona: persona, origin: origin);
+    if (eligible.isEmpty && !hasResources && !hasPrompts) return '';
+
+    final buf = StringBuffer();
+    buf.writeln('MCP EXTERNAL TOOLS (callable directly as "action"):');
+    final cap = _mcpServers.promptToolCap;
+    final shown = eligible.take(cap).toList();
+    for (final entry in shown) {
+      final schema = formatCompactMcpSchema(entry.tool.inputSchema);
+      final desc = entry.tool.description.trim();
+      final shortDesc =
+          desc.length > 120 ? '${desc.substring(0, 117)}...' : desc;
+      final policy = entry.server.effectivePolicyFor(entry.tool);
+      final gateTag =
+          policy.interactivePolicy == McpInteractivePolicy.askHuman
+              ? ' [askHuman]'
+              : '';
+      buf.writeln(
+        '- ${entry.exposedName}: $schema - [${entry.server.slug}]$gateTag ${shortDesc.isNotEmpty ? shortDesc : entry.tool.name}',
+      );
+    }
+    if (eligible.length > cap) {
+      buf.writeln(
+        '... (${eligible.length - cap} additional MCP tool(s) omitted due to mcp_prompt_tool_cap=$cap).',
+      );
+    }
+    if (hasResources) {
+      buf.writeln('[MCP Resources]');
+      buf.writeln(
+        '- ${McpServerService.mcpListResourcesTool}: {"server_slug?": "string", "cursor?": "string"} - List available MCP resources and URI templates',
+      );
+      buf.writeln(
+        '- ${McpServerService.mcpReadResourceTool}: {"server_slug": "string", "uri": "string"} - Read content from an MCP resource URI',
+      );
+    }
+    if (hasPrompts) {
+      buf.writeln('[MCP Prompts]');
+      buf.writeln(
+        '- ${McpServerService.mcpListPromptsTool}: {"server_slug?": "string", "cursor?": "string"} - List reusable MCP prompt templates',
+      );
+      buf.writeln(
+        '- ${McpServerService.mcpGetPromptTool}: {"server_slug": "string", "name": "string", "arguments?": "object"} - Render a named MCP prompt template',
+      );
+    }
     return buf.toString().trim();
   }
 
@@ -324,11 +454,38 @@ CHANNEL DELIVERY RULES:
     String rawAction,
     Map<String, dynamic> params, {
     required TaskOriginContext originContext,
+    AgentPersona? persona,
+    bool allowInteractiveHitl = false,
+    McpCancelToken? cancelToken,
     String? latestCapturePath,
     DestructiveConfirmCallback? confirmAction,
     DeliverMediaCallback? onDeliverMedia,
   }) async {
     final action = normalizeToolName(rawAction);
+
+    if (McpServerService.isMetaTool(action)) {
+      return _executeMcpMetaTool(
+        action,
+        params,
+        originContext: originContext,
+        persona: persona,
+        allowInteractiveHitl: allowInteractiveHitl,
+        cancelToken: cancelToken,
+        confirmAction: confirmAction,
+      );
+    }
+
+    if (action.startsWith('mcp__')) {
+      return _executeMcpToolCall(
+        action,
+        params,
+        originContext: originContext,
+        persona: persona,
+        allowInteractiveHitl: allowInteractiveHitl,
+        cancelToken: cancelToken,
+        confirmAction: confirmAction,
+      );
+    }
 
     switch (action) {
       // ─── File System & Media ───────────────────────────────────────────
@@ -1037,5 +1194,354 @@ CHANNEL DELIVERY RULES:
     } catch (_) {
       return null;
     }
+  }
+
+  Future<AgentToolResult> _executeMcpToolCall(
+    String action,
+    Map<String, dynamic> params, {
+    required TaskOriginContext originContext,
+    AgentPersona? persona,
+    required bool allowInteractiveHitl,
+    McpCancelToken? cancelToken,
+    DestructiveConfirmCallback? confirmAction,
+  }) async {
+    if (!_mcpServers.mcpEnabled) {
+      return const AgentToolResult(
+        success: false,
+        message: 'MCP integration is globally disabled in Settings -> MCP Servers.',
+      );
+    }
+    final target = _mcpServers.resolveToolTarget(action);
+    if (target == null) {
+      return AgentToolResult(
+        success: false,
+        message:
+            'MCP tool "$action" is not configured or its server capabilities are not cached.',
+      );
+    }
+    if (!target.server.isEnabled) {
+      return AgentToolResult(
+        success: false,
+        message: 'MCP server "${target.server.name}" is disabled.',
+      );
+    }
+    if (originContext.channel == TaskOriginChannel.routineAutomated &&
+        !_mcpServers.allowMcpInBackground) {
+      return const AgentToolResult(
+        success: false,
+        message: 'MCP calls are blocked in automated background routines.',
+      );
+    }
+    if (!_mcpServers.isToolEligibleForPersona(
+      target.server,
+      target.tool,
+      persona: persona,
+      origin: originContext,
+    )) {
+      return AgentToolResult(
+        success: false,
+        message:
+            'MCP tool "${target.exposedName}" is not permitted for the active persona or execution channel.',
+      );
+    }
+
+    final policy = target.server.effectivePolicyFor(target.tool);
+    if (policy.interactivePolicy == McpInteractivePolicy.askHuman) {
+      if (!allowInteractiveHitl || confirmAction == null) {
+        return AgentToolResult(
+          success: false,
+          message:
+              'Blocked "${target.exposedName}" on "${target.server.name}": interactive human confirmation (In-App or Telegram HITL) is unavailable.',
+        );
+      }
+      final redacted = McpSecretRedactor.redactArguments(params);
+      final argsJson = jsonEncode(redacted);
+      final argsSummary =
+          argsJson.length > 350 ? '${argsJson.substring(0, 347)}...' : argsJson;
+      final approved = await confirmAction(
+        'Approve MCP tool "${target.tool.name}" on "${target.server.name}"?\nArgs: $argsSummary',
+      );
+      if (!approved) {
+        return AgentToolResult(
+          success: false,
+          message:
+              'Human denied MCP tool "${target.tool.name}" on "${target.server.name}".',
+        );
+      }
+    }
+
+    final token = cancelToken ?? McpCancelToken();
+    _mcpServers.registerActiveCancelToken(target.server.id, token);
+    try {
+      final result = await _mcpClient.callTool(
+        target.server,
+        rawToolName: target.tool.name,
+        arguments: params,
+        cancelToken: token,
+      );
+      return result;
+    } on McpClientException catch (e) {
+      await _mcpServers.recordServerError(
+        target.server.id,
+        message: e.message,
+        kind: e.kind,
+      );
+      return AgentToolResult(
+        success: false,
+        message: e.toString(),
+        data: {
+          'server_slug': e.serverSlug,
+          'error_kind': e.kind.storageValue,
+          if (e.httpStatus != null) 'http_status': e.httpStatus,
+          if (e.jsonRpcCode != null) 'json_rpc_code': e.jsonRpcCode,
+        },
+      );
+    } finally {
+      _mcpServers.unregisterActiveCancelToken(target.server.id, token);
+    }
+  }
+
+  Future<AgentToolResult> _executeMcpMetaTool(
+    String action,
+    Map<String, dynamic> params, {
+    required TaskOriginContext originContext,
+    AgentPersona? persona,
+    required bool allowInteractiveHitl,
+    McpCancelToken? cancelToken,
+    DestructiveConfirmCallback? confirmAction,
+  }) async {
+    if (!_mcpServers.mcpEnabled) {
+      return const AgentToolResult(
+        success: false,
+        message: 'MCP integration is globally disabled in Settings -> MCP Servers.',
+      );
+    }
+    if (originContext.channel == TaskOriginChannel.routineAutomated &&
+        !_mcpServers.allowMcpInBackground) {
+      return const AgentToolResult(
+        success: false,
+        message: 'MCP meta-tools are blocked in automated background routines.',
+      );
+    }
+
+    final eligible = _mcpServers.eligibleServers(
+      persona: persona,
+      origin: originContext,
+    );
+    if (eligible.isEmpty) {
+      return const AgentToolResult(
+        success: false,
+        message: 'No enabled MCP servers are available for the active persona.',
+      );
+    }
+
+    final requestedSlug = params['server_slug']?.toString().trim() ?? '';
+    McpServerConfig? resolveSingleServer() {
+      if (requestedSlug.isNotEmpty) {
+        for (final s in eligible) {
+          if (s.slug == requestedSlug) return s;
+        }
+        return null;
+      }
+      if (eligible.length == 1) return eligible.first;
+      return null;
+    }
+
+    final token = cancelToken ?? McpCancelToken();
+
+    try {
+      switch (action) {
+        case McpServerService.mcpListResourcesTool:
+          if (requestedSlug.isNotEmpty) {
+            final server = resolveSingleServer();
+            if (server == null) {
+              return AgentToolResult(
+                success: false,
+                message: 'MCP server "$requestedSlug" is not eligible or enabled.',
+              );
+            }
+            _mcpServers.registerActiveCancelToken(server.id, token);
+            try {
+              final cursor = params['cursor']?.toString();
+              final res = await _mcpClient.listResources(
+                server,
+                cursor: cursor,
+                cancelToken: token,
+              );
+              return AgentToolResult(
+                success: true,
+                message: jsonEncode({'server_slug': server.slug, ...res}),
+                data: {'server_slug': server.slug, ...res},
+              );
+            } finally {
+              _mcpServers.unregisterActiveCancelToken(server.id, token);
+            }
+          }
+          final combined = [
+            for (final s in eligible)
+              {
+                'server_slug': s.slug,
+                'resources': s.cachedResources.map((r) => r.toJson()).toList(),
+                'resource_templates':
+                    s.cachedResourceTemplates.map((t) => t.toJson()).toList(),
+              },
+          ];
+          return AgentToolResult(
+            success: true,
+            message: jsonEncode({'servers': combined}),
+            data: {'servers': combined},
+          );
+
+        case McpServerService.mcpReadResourceTool:
+          final server = resolveSingleServer();
+          final uri = params['uri']?.toString().trim() ?? '';
+          if (server == null) {
+            return AgentToolResult(
+              success: false,
+              message: 'mcp_read_resource requires an eligible "server_slug".',
+            );
+          }
+          if (uri.isEmpty) {
+            return const AgentToolResult(
+              success: false,
+              message: 'mcp_read_resource requires a non-empty "uri".',
+            );
+          }
+          if (server.defaultToolPolicy == McpInteractivePolicy.askHuman) {
+            if (!allowInteractiveHitl || confirmAction == null) {
+              return AgentToolResult(
+                success: false,
+                message:
+                    'Blocked mcp_read_resource on "${server.name}": interactive human confirmation is unavailable.',
+              );
+            }
+            final approved = await confirmAction(
+              'Read MCP resource "$uri" from "${server.name}"?',
+            );
+            if (!approved) {
+              return AgentToolResult(
+                success: false,
+                message: 'Human denied reading MCP resource "$uri".',
+              );
+            }
+          }
+          _mcpServers.registerActiveCancelToken(server.id, token);
+          try {
+            return await _mcpClient.readResource(
+              server,
+              uri: uri,
+              cancelToken: token,
+            );
+          } finally {
+            _mcpServers.unregisterActiveCancelToken(server.id, token);
+          }
+
+        case McpServerService.mcpListPromptsTool:
+          if (requestedSlug.isNotEmpty) {
+            final server = resolveSingleServer();
+            if (server == null) {
+              return AgentToolResult(
+                success: false,
+                message: 'MCP server "$requestedSlug" is not eligible or enabled.',
+              );
+            }
+            _mcpServers.registerActiveCancelToken(server.id, token);
+            try {
+              final cursor = params['cursor']?.toString();
+              final res = await _mcpClient.listPrompts(
+                server,
+                cursor: cursor,
+                cancelToken: token,
+              );
+              return AgentToolResult(
+                success: true,
+                message: jsonEncode({'server_slug': server.slug, ...res}),
+                data: {'server_slug': server.slug, ...res},
+              );
+            } finally {
+              _mcpServers.unregisterActiveCancelToken(server.id, token);
+            }
+          }
+          final combinedPrompts = [
+            for (final s in eligible)
+              {
+                'server_slug': s.slug,
+                'prompts': s.cachedPrompts.map((p) => p.toJson()).toList(),
+              },
+          ];
+          return AgentToolResult(
+            success: true,
+            message: jsonEncode({'servers': combinedPrompts}),
+            data: {'servers': combinedPrompts},
+          );
+
+        case McpServerService.mcpGetPromptTool:
+          final server = resolveSingleServer();
+          final name = params['name']?.toString().trim() ?? '';
+          if (server == null) {
+            return AgentToolResult(
+              success: false,
+              message: 'mcp_get_prompt requires an eligible "server_slug".',
+            );
+          }
+          if (name.isEmpty) {
+            return const AgentToolResult(
+              success: false,
+              message: 'mcp_get_prompt requires a non-empty "name".',
+            );
+          }
+          final rawArgs = params['arguments'];
+          final strArgs = <String, String>{};
+          if (rawArgs is Map) {
+            for (final e in rawArgs.entries) {
+              strArgs[e.key.toString()] = e.value?.toString() ?? '';
+            }
+          }
+          _mcpServers.registerActiveCancelToken(server.id, token);
+          try {
+            final res = await _mcpClient.getPrompt(
+              server,
+              name: name,
+              arguments: strArgs,
+              cancelToken: token,
+            );
+            final scrubbed = McpSecretRedactor.scrubText(jsonEncode(res));
+            return AgentToolResult(
+              success: true,
+              message:
+                  '<mcp_untrusted_output server="${server.slug}">\n$scrubbed\n</mcp_untrusted_output>',
+              data: res,
+            );
+          } finally {
+            _mcpServers.unregisterActiveCancelToken(server.id, token);
+          }
+      }
+    } on McpClientException catch (e) {
+      final server = requestedSlug.isNotEmpty
+          ? _mcpServers.getBySlug(requestedSlug)
+          : (eligible.length == 1 ? eligible.first : null);
+      if (server != null) {
+        await _mcpServers.recordServerError(
+          server.id,
+          message: e.message,
+          kind: e.kind,
+        );
+      }
+      return AgentToolResult(
+        success: false,
+        message: e.toString(),
+        data: {
+          'server_slug': e.serverSlug,
+          'error_kind': e.kind.storageValue,
+          if (e.httpStatus != null) 'http_status': e.httpStatus,
+          if (e.jsonRpcCode != null) 'json_rpc_code': e.jsonRpcCode,
+        },
+      );
+    }
+
+    return AgentToolResult(
+      success: false,
+      message: 'Unsupported MCP meta-tool "$action".',
+    );
   }
 }

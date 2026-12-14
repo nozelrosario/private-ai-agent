@@ -6,6 +6,7 @@ import '../models/custom_skill.dart';
 import '../utils/json_helpers.dart';
 import 'ai_service.dart';
 import 'custom_skill_service.dart';
+import 'mcp_server_service.dart';
 import 'persona_service.dart';
 import 'routine_service.dart';
 
@@ -279,12 +280,14 @@ class PersonaRouterService {
           .whereType<CustomSkill>()
           .map((s) => '${s.name} (${s.triggerKeywords.take(4).join(', ')})')
           .toList();
+      final mcpSummaries = McpServerService().summarizePersonaMcpCapabilities(p);
       return {
         'id': p.id,
         'name': p.name,
         'description': p.description,
         'is_default_fallback': p.id == fallbackPersona.id,
         'scoped_skills': scopedSummaries,
+        if (mcpSummaries.isNotEmpty) 'mcp_tools': mcpSummaries,
       };
     }).toList();
 
@@ -435,9 +438,11 @@ ${jsonEncode(routineCatalog)}
 
     for (final p in livePersonas) {
       int score = 0;
+      final mcpSummaries = McpServerService().summarizePersonaMcpCapabilities(p);
       final tokens = <String>{
         ..._tokenize(p.name),
         ..._tokenize(p.description),
+        for (final mcpSummary in mcpSummaries) ..._tokenize(mcpSummary),
         for (final sid in p.assignedSkillIds)
           if (skillMap.containsKey(sid)) ...[
             ..._tokenize(skillMap[sid]!.name),

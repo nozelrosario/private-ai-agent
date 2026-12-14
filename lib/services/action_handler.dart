@@ -10,6 +10,7 @@ import 'ai_service.dart';
 import 'app_launcher_service.dart';
 import 'communication_service.dart';
 import 'contacts_service.dart';
+import 'mcp_auth_provider.dart';
 import 'screen_automation_service.dart';
 import 'shizuku_service.dart';
 import 'system_control_service.dart';
@@ -370,6 +371,8 @@ class ActionHandler {
               action.action,
               action.params,
               originContext: resolvedOrigin,
+              persona: persona,
+              allowInteractiveHitl: onHumanInputRequired != null,
               onDeliverMedia: onDeliverMedia,
               confirmAction: (question) async {
                 if (onHumanInputRequired != null) {
@@ -389,20 +392,23 @@ class ActionHandler {
               },
             );
             actionSuccess = toolRes.success;
-            result = toolRes.message;
-            if (toolRes.attachment != null) {
-              final att = toolRes.attachment!;
+            result = McpSecretRedactor.scrubText(toolRes.message);
+            final allAtts = toolRes.allAttachments;
+            if (allAtts.isNotEmpty) {
+              final last = allAtts.last;
               metadata = {
-                'attachments': [att.toJson(includeBase64: true)],
-                'media_type': att.mediaType,
-                'file_path': att.path,
-                'file_name': att.fileName,
-                if (att.caption != null) 'caption': att.caption,
-                if (att.base64Data != null) 'base64': att.base64Data,
+                'attachments': allAtts
+                    .map((a) => a.toJson(includeBase64: true))
+                    .toList(),
+                'media_type': last.mediaType,
+                'file_path': last.path,
+                'file_name': last.fileName,
+                if (last.caption != null) 'caption': last.caption,
+                if (last.base64Data != null) 'base64': last.base64Data,
               };
             }
           } else {
-            result = action.response;
+            result = McpSecretRedactor.scrubText(action.response);
           }
       }
 

@@ -5,6 +5,9 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/agent_action.dart';
 import 'agent_tool_registry.dart';
+import 'mcp_auth_provider.dart';
+import 'mcp_client_service.dart';
+import 'mcp_server_service.dart';
 
 class AiResponse {
   final String content;
@@ -880,6 +883,19 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         '\n\nEXTENDED SINGLE-STEP TOOLS (also available inside execute_task):\n'
         '${AgentToolRegistry().buildSingleStepToolsPrompt()}',
       );
+      final mcp = McpServerService();
+      if (mcp.mcpEnabled) {
+        final activeNames = mcp.servers
+            .where((s) => s.isEnabled)
+            .map((s) => '${s.name} (${s.slug})')
+            .toList();
+        if (activeNames.isNotEmpty) {
+          buf.write(
+            '\n\nEXTERNAL MCP SERVERS (available inside `execute_task`): '
+            '${activeNames.join(', ')}. Delegate external MCP actions via `execute_task`.',
+          );
+        }
+      }
     }
     if (appendix != null && appendix.trim().isNotEmpty) {
       buf.write('\n\nACTIVE PERSONA INSTRUCTIONS:\n${appendix.trim()}');
@@ -957,7 +973,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
       });
 
       developer.log(
-        'API Request: $requestUrl\n$requestBody',
+        'API Request: $requestUrl\n${McpSecretRedactor.scrubText(requestBody)}',
         name: 'AiService',
       );
 
@@ -992,7 +1008,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
       }
 
       developer.log(
-        'API Response [${response.statusCode}]: ${response.body}',
+        'API Response [${response.statusCode}]: ${McpSecretRedactor.scrubText(response.body)}',
         name: 'AiService',
       );
 
@@ -1122,51 +1138,44 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
       final accumulatedContent = StringBuffer();
       bool inThinkBlock = false;
 
-      final lineStream = response.stream
-          .transform(utf8.decoder)
-          .transform(const LineSplitter());
+      await for (final evt in parseSseByteStream(response.stream)) {
+        final dataStr = evt.data.trim();
+        if (dataStr.isEmpty) continue;
+        if (dataStr == '[DONE]') break;
+        try {
+          final json = jsonDecode(dataStr);
+          if (json is Map && json['choices'] is List) {
+            final choices = json['choices'] as List;
+            if (choices.isNotEmpty) {
+              final choice = choices[0];
+              if (choice is! Map) continue;
+              final rawDelta = choice['delta'];
+              final delta = rawDelta is Map ? rawDelta : const {};
+              final rawContent = delta['content'];
+              if (rawContent is String && rawContent.isNotEmpty) {
+                final content = rawContent;
+                accumulatedContent.write(content);
 
-      await for (final line in lineStream) {
-        final trimmedLine = line.trim();
-        if (trimmedLine.isEmpty) continue;
-        if (trimmedLine.startsWith('data:')) {
-          final dataStr = trimmedLine.substring(5).trim();
-          if (dataStr == '[DONE]') break;
-          try {
-            final json = jsonDecode(dataStr);
-            if (json is Map && json['choices'] is List) {
-              final choices = json['choices'] as List;
-              if (choices.isNotEmpty) {
-                final choice = choices[0];
-                if (choice is! Map) continue;
-                final rawDelta = choice['delta'];
-                final delta = rawDelta is Map ? rawDelta : const {};
-                final rawContent = delta['content'];
-                if (rawContent is String && rawContent.isNotEmpty) {
-                  final content = rawContent;
-                  accumulatedContent.write(content);
-
-                  if (content.contains('<think>')) {
-                    inThinkBlock = true;
-                    final parts = content.split('<think>');
-                    if (parts[0].isNotEmpty) {
-                      yield parts[0];
-                    }
-                  } else if (content.contains('</think>')) {
-                    inThinkBlock = false;
-                    final parts = content.split('</think>');
-                    if (parts.length > 1 && parts[1].isNotEmpty) {
-                      yield parts[1];
-                    }
-                  } else if (!inThinkBlock) {
-                    yield content;
+                if (content.contains('<think>')) {
+                  inThinkBlock = true;
+                  final parts = content.split('<think>');
+                  if (parts[0].isNotEmpty) {
+                    yield parts[0];
                   }
+                } else if (content.contains('</think>')) {
+                  inThinkBlock = false;
+                  final parts = content.split('</think>');
+                  if (parts.length > 1 && parts[1].isNotEmpty) {
+                    yield parts[1];
+                  }
+                } else if (!inThinkBlock) {
+                  yield content;
                 }
-                if (choice['finish_reason'] != null) break;
               }
+              if (choice['finish_reason'] != null) break;
             }
-          } catch (_) {}
-        }
+          }
+        } catch (_) {}
       }
 
       client.close();

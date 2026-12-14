@@ -320,13 +320,16 @@ Rules:
   static String buildTaskSystemPrompt({
     required AgentToolRegistry toolRegistry,
     required TaskOriginContext origin,
+    AgentPersona? persona,
     bool includeNotifyUser = false,
     bool includeAskHuman = false,
     String? hitlChannelLabel,
   }) {
     final buf = StringBuffer(baseTaskSystemPrompt);
     buf.writeln();
-    buf.writeln(toolRegistry.buildTaskLoopToolsPrompt(origin: origin));
+    buf.writeln(
+      toolRegistry.buildTaskLoopToolsPrompt(origin: origin, persona: persona),
+    );
     if (!includeNotifyUser && !includeAskHuman) {
       return buf.toString();
     }
