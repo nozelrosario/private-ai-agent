@@ -412,6 +412,12 @@ void main() {
               'data: ${jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': {'tools': [{'name': 'legacy_tool', 'description': 'SSE tool'}]}})}\n\n',
             );
             await sseResponse?.flush();
+          } else if (id != null) {
+            sseResponse?.write('event: message\n');
+            sseResponse?.write(
+              'data: ${jsonEncode({'jsonrpc': '2.0', 'id': id, 'error': {'code': -32601, 'message': 'Method not found'}})}\n\n',
+            );
+            await sseResponse?.flush();
           }
         }
       });
@@ -466,7 +472,7 @@ void main() {
         createClient().refreshCapabilities(cfg),
         throwsA(
           isA<McpClientException>()
-              .having((e) => e.kind, 'kind', McpErrorKind.protocolError),
+              .having((e) => e.kind, 'kind', McpErrorKind.forbidden),
         ),
       );
     });
@@ -622,7 +628,16 @@ void main() {
       final hugeRes = await client.callTool(cfg, rawToolName: 'huge_tool');
       expect(hugeRes.success, isTrue);
       expect(hugeRes.message, contains('agent_workspace/tmp/'));
-      expect(hugeRes.message, contains('exceeded 5 MB limit'));
+      expect(hugeRes.message, contains('offset=12000'));
+      final spilledFiles = Directory('${tempDir.path}/agent_workspace/tmp')
+          .listSync()
+          .whereType<File>()
+          .toList();
+      expect(spilledFiles, isNotEmpty);
+      expect(
+        await spilledFiles.first.readAsString(),
+        contains('exceeded 5 MB limit'),
+      );
       expect(hugeRes.allAttachments.length, 1);
       expect(File(hugeRes.allAttachments.first.path).existsSync(), isTrue);
 
