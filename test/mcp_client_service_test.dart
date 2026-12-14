@@ -24,13 +24,20 @@ void main() {
     }
   });
 
+  HttpClient _createRealHttpClient(McpServerConfig _) {
+    final prev = HttpOverrides.global;
+    HttpOverrides.global = null;
+    try {
+      return HttpClient();
+    } finally {
+      HttpOverrides.global = prev;
+    }
+  }
+
   McpClientService createClient([McpServerSecrets secrets = const McpServerSecrets()]) {
     return McpClientService(
       authProvider: StaticMcpAuthProvider((_) async => secrets),
-      httpClientFactory: (_) => HttpOverrides.runWithHttpOverrides(
-        HttpClient.new,
-        null,
-      ),
+      httpClientFactory: _createRealHttpClient,
       workspaceDirectoryProvider: () async => tempDir,
     );
   }

@@ -194,14 +194,14 @@ void main() {
       isTrue,
     );
 
-    // Skipping sk_gh and p_dev removes missing MCP warnings dynamically.
-    plan.skillReviews.single.conflictAction = ImportConflictAction.skip;
+    // Deselecting sk_gh and skipping p_dev removes missing MCP warnings dynamically.
+    plan.skillReviews.single.isSelected = false;
     devReview.conflictAction = ImportConflictAction.skip;
     expect(transfer.findMissingMcpRequirements(plan), isEmpty);
 
     // Enabling the server satisfies the skill tool requirement.
     mcpService.configureForTest(mcpEnabled: true, initialServers: const [srv]);
-    plan.skillReviews.single.conflictAction = ImportConflictAction.overwrite;
+    plan.skillReviews.single.isSelected = true;
     expect(transfer.findMissingMcpRequirements(plan), isEmpty);
   });
 

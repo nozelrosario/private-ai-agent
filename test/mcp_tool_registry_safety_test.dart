@@ -288,10 +288,15 @@ void main() {
 
     final client = McpClientService(
       authProvider: mcpService.createAuthProvider(),
-      httpClientFactory: (_) => HttpOverrides.runWithHttpOverrides(
-        HttpClient.new,
-        null,
-      ),
+      httpClientFactory: (_) {
+        final prev = HttpOverrides.global;
+        HttpOverrides.global = null;
+        try {
+          return HttpClient();
+        } finally {
+          HttpOverrides.global = prev;
+        }
+      },
       workspaceDirectoryProvider: () async => tempDir,
     );
     final registry = AgentToolRegistry(mcpServers: mcpService, mcpClient: client);
