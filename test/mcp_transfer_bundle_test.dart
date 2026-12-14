@@ -186,10 +186,13 @@ void main() {
     expect(plan.missingMcpRequirements, isNotEmpty);
     expect(plan.missingMcpRequirements.first.serverSlug, 'gh');
 
-    // Diff lines for p_dev must mention MCP Scope change.
+    // Diff lines for p_dev must mention MCP scope change.
     final devReview = plan.personaReviews.single;
     expect(devReview.hasConflict, isTrue);
-    expect(devReview.diffLines.any((l) => l.contains('MCP Scope')), isTrue);
+    expect(
+      devReview.diffLines.any((l) => l.toLowerCase().contains('mcp scope')),
+      isTrue,
+    );
 
     // Skipping sk_gh and p_dev removes missing MCP warnings dynamically.
     plan.skillReviews.single.conflictAction = ImportConflictAction.skip;

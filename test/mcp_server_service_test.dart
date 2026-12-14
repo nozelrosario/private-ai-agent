@@ -168,7 +168,10 @@ void main() {
         name: 'Tool Mapper',
         slug: 'mapper',
         url: 'https://tools.example.com/mcp',
+        authType: McpAuthType.bearer,
       ),
+      newSecrets: const McpServerSecrets(bearerToken: 'mapper_secret_999'),
+      replaceSecrets: true,
     );
     await service.updateServerCapabilities(
       server.id,
@@ -196,6 +199,6 @@ void main() {
     expect(targetLong?.tool.name, longRaw);
     final targetRaw = service.resolveToolTarget('mcp__mapper__foo bar');
     expect(targetRaw?.tool.name, 'foo bar');
-    expect(McpSecretRedactor.scrubText('Bearer lin_tok_2'), isNot(contains('lin_tok_2')));
+    expect(McpSecretRedactor.scrubText('Bearer mapper_secret_999'), 'Bearer [REDACTED]');
   });
 }

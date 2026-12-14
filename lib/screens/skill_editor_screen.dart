@@ -1767,30 +1767,46 @@ class _SkillEditorScreenState extends State<SkillEditorScreen>
                                 ),
                               ),
                               const SizedBox(width: 6),
-                              MicroMetaPill(
-                                icon: actionIcon,
-                                label:
-                                    step.actionTypeHint?.toUpperCase() ?? 'ACTION',
-                                fg: actionColor,
-                                bg: actionColor.withValues(alpha: 0.14),
-                              ),
-                              if (step.targetAppPackage != null &&
-                                  step.targetAppPackage!.trim().isNotEmpty) ...[
-                                const SizedBox(width: 5),
-                                Expanded(
-                                  child: Align(
-                                    alignment: Alignment.centerLeft,
-                                    child: MicroMetaPill(
-                                      label: step.targetAppPackage!,
-                                      fg: palette.textSecondary,
-                                      bg: palette.neutralChipBg,
-                                      borderColor: palette.borderSubtle,
-                                      monospace: true,
+                              Expanded(
+                                child: Wrap(
+                                  spacing: 5,
+                                  runSpacing: 4,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    Builder(
+                                      builder: (_) {
+                                        final rawHint =
+                                            step.actionTypeHint ?? 'ACTION';
+                                        final badgeLabel =
+                                            rawHint.startsWith('mcp__')
+                                                ? SkillActionTypes.label(rawHint)
+                                                : rawHint.toUpperCase();
+                                        final compactBadge =
+                                            badgeLabel.length > 22
+                                                ? '${badgeLabel.substring(0, 19)}...'
+                                                : badgeLabel;
+                                        return MicroMetaPill(
+                                          icon: actionIcon,
+                                          label: compactBadge,
+                                          fg: actionColor,
+                                          bg: actionColor.withValues(alpha: 0.14),
+                                        );
+                                      },
                                     ),
-                                  ),
+                                    if (step.targetAppPackage != null &&
+                                        step.targetAppPackage!
+                                            .trim()
+                                            .isNotEmpty)
+                                      MicroMetaPill(
+                                        label: step.targetAppPackage!,
+                                        fg: palette.textSecondary,
+                                        bg: palette.neutralChipBg,
+                                        borderColor: palette.borderSubtle,
+                                        monospace: true,
+                                      ),
+                                  ],
                                 ),
-                              ] else
-                                const Spacer(),
+                              ),
                               if (step.requiresConfirmation)
                                 Padding(
                                   padding: const EdgeInsets.only(left: 4),

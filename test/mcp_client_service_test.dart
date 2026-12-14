@@ -27,6 +27,10 @@ void main() {
   McpClientService createClient([McpServerSecrets secrets = const McpServerSecrets()]) {
     return McpClientService(
       authProvider: StaticMcpAuthProvider((_) async => secrets),
+      httpClientFactory: (_) => HttpOverrides.runWithHttpOverrides(
+        HttpClient.new,
+        null,
+      ),
       workspaceDirectoryProvider: () async => tempDir,
     );
   }
