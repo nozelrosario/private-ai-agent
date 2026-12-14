@@ -9,11 +9,6 @@ import 'package:private_agent/models/mcp_server.dart';
 import 'package:private_agent/services/mcp_auth_provider.dart';
 import 'package:private_agent/services/mcp_client_service.dart';
 
-class _FakeX509Certificate implements X509Certificate {
-  @override
-  dynamic noSuchMethod(Invocation invocation) => null;
-}
-
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -69,34 +64,53 @@ void main() {
       }
     });
 
-    test('badCertificateCallback matches normalized host and port only when opted in', () {
-      final client = createClient();
-      final cert = _FakeX509Certificate();
-
-      final strictServer = McpServerConfig(
+    test('self-signed TLS host/port pinning matches normalized host and port only when opted in', () {
+      const strictServer = McpServerConfig(
         id: 's1',
         name: 'Strict',
         slug: 'strict',
         url: 'https://lan.local/mcp',
         trustSelfSignedCert: false,
       );
-      final strictHttp = client.createHttpClientForTest(
-        strictServer,
-        Uri.parse(strictServer.url),
+      final uri = Uri.parse(strictServer.url);
+      expect(
+        McpClientService.shouldTrustSelfSignedCertForTest(
+          strictServer,
+          uri,
+          'LAN.LOCAL',
+          443,
+        ),
+        isFalse,
       );
-      expect(strictHttp.badCertificateCallback, isNull);
-      strictHttp.close(force: true);
 
       final trustedServer = strictServer.copyWith(trustSelfSignedCert: true);
-      final trustedHttp = client.createHttpClientForTest(
-        trustedServer,
-        Uri.parse(trustedServer.url),
+      expect(
+        McpClientService.shouldTrustSelfSignedCertForTest(
+          trustedServer,
+          uri,
+          'LAN.LOCAL',
+          443,
+        ),
+        isTrue,
       );
-      final cb = trustedHttp.badCertificateCallback!;
-      expect(cb(cert, 'LAN.LOCAL', 443), isTrue);
-      expect(cb(cert, 'lan.local', 8443), isFalse);
-      expect(cb(cert, 'other.local', 443), isFalse);
-      trustedHttp.close(force: true);
+      expect(
+        McpClientService.shouldTrustSelfSignedCertForTest(
+          trustedServer,
+          uri,
+          'lan.local',
+          8443,
+        ),
+        isFalse,
+      );
+      expect(
+        McpClientService.shouldTrustSelfSignedCertForTest(
+          trustedServer,
+          uri,
+          'other.local',
+          443,
+        ),
+        isFalse,
+      );
     });
   });
 

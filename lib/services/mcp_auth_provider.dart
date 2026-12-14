@@ -189,7 +189,7 @@ class McpSecretRedactor {
 
   static final RegExp _sensitiveArgKeyPattern = RegExp(
     r'(password|pass|token|secret|api_?key|auth|cookie|credential|bearer)',
-    caseInsensitive: true,
+    caseSensitive: false,
   );
 
   static Iterable<String> Function()? _activeSecretsProvider;

@@ -549,7 +549,7 @@ class McpServerService {
       return const McpServerRefreshResult(
         success: false,
         errorMessage: 'Server not found.',
-        errorKind: McpErrorKind.unknown,
+        errorKind: McpErrorKind.protocolError,
       );
     }
     final activeClient = client ?? McpClientService(authProvider: createAuthProvider());
@@ -575,13 +575,13 @@ class McpServerService {
       await recordServerError(
         serverId,
         message: scrubbed,
-        kind: McpErrorKind.unknown,
+        kind: McpErrorKind.unreachable,
       );
       return McpServerRefreshResult(
         success: false,
         server: getById(serverId),
         errorMessage: scrubbed,
-        errorKind: McpErrorKind.unknown,
+        errorKind: McpErrorKind.unreachable,
       );
     }
   }
@@ -630,7 +630,7 @@ class McpServerService {
       return McpServerRefreshResult(
         success: false,
         errorMessage: McpSecretRedactor.scrubText(e.toString()),
-        errorKind: McpErrorKind.unknown,
+        errorKind: McpErrorKind.unreachable,
       );
     }
   }

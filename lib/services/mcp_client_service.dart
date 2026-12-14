@@ -160,8 +160,20 @@ class McpClientService {
   int _allocateRpcId() => _nextRpcId++;
 
   @visibleForTesting
-  HttpClient createHttpClientForTest(McpServerConfig server, Uri targetUri) =>
-      _createHttpClient(server, targetUri);
+  static bool shouldTrustSelfSignedCertForTest(
+    McpServerConfig server,
+    Uri targetUri,
+    String host,
+    int port,
+  ) {
+    if (!server.trustSelfSignedCert ||
+        targetUri.scheme.toLowerCase() != 'https') {
+      return false;
+    }
+    final expectedHost = targetUri.host.toLowerCase();
+    final expectedPort = McpServerConfig.normalizedPort(targetUri);
+    return host.toLowerCase() == expectedHost && port == expectedPort;
+  }
 
   HttpClient _createHttpClient(McpServerConfig server, Uri targetUri) {
     final client = _httpClientFactory != null
@@ -173,12 +185,9 @@ class McpClientService {
     // trustSelfSignedCert is explicitly opted in on this server.
     if (server.trustSelfSignedCert &&
         targetUri.scheme.toLowerCase() == 'https') {
-      final expectedHost = targetUri.host.toLowerCase();
-      final expectedPort = McpServerConfig.normalizedPort(targetUri);
       client.badCertificateCallback =
-          (X509Certificate cert, String host, int port) {
-        return host.toLowerCase() == expectedHost && port == expectedPort;
-      };
+          (X509Certificate cert, String host, int port) =>
+              shouldTrustSelfSignedCertForTest(server, targetUri, host, port);
     }
     return client;
   }

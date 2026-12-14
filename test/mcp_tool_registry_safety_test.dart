@@ -67,11 +67,10 @@ void main() {
       'mcp_get_prompt',
     );
 
-    final registry = AgentToolRegistry(mcpServers: mcpService);
-    expect(registry.supportsTool('mcp__github__list_issues'), isTrue);
-    expect(registry.isDynamicTool('mcp__github__list_issues'), isTrue);
-    expect(registry.supportsTool('mcp_read_resource'), isTrue);
-    expect(registry.isDynamicTool('mcp_read_resource'), isTrue);
+    expect(AgentToolRegistry.supportsTool('mcp__github__list_issues'), isTrue);
+    expect(AgentToolRegistry.isDynamicTool('mcp__github__list_issues'), isTrue);
+    expect(AgentToolRegistry.supportsTool('mcp_read_resource'), isTrue);
+    expect(AgentToolRegistry.isDynamicTool('mcp_read_resource'), isTrue);
   });
 
   test('annotation precedence respects destructive & explicit per-tool overrides', () {
@@ -400,7 +399,14 @@ void main() {
     );
     final historyRaw = await File('${tempDir.path}/task_history.jsonl').readAsString();
     expect(historyRaw, isNot(contains(secretVal)));
-    expect(historyRaw, contains('[REDACTED_MCP_SECRET]'));
+    expect(historyRaw, contains('[REDACTED]'));
+
+    final redactedArgs = McpSecretRedactor.redactArguments({
+      'apiKey': 'abc1234',
+      'query': 'hello $secretVal',
+    });
+    expect(redactedArgs['apiKey'], '[REDACTED]');
+    expect(redactedArgs['query'], 'hello [REDACTED]');
 
     final persona = AgentPersona(
       id: 'p_mem_sec',
@@ -426,6 +432,6 @@ void main() {
     expect(memFile.existsSync(), isTrue);
     final raw = await memFile.readAsString();
     expect(raw, isNot(contains(secretVal)));
-    expect(raw, contains('[REDACTED_MCP_SECRET]'));
+    expect(raw, contains('[REDACTED]'));
   });
 }
