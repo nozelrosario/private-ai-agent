@@ -815,6 +815,11 @@ void main() {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
     server.listen((req) async {
+      if (req.method != 'POST') {
+        req.response.statusCode = 202;
+        await req.response.close();
+        return;
+      }
       final raw = await utf8.decoder.bind(req).join();
       final msg = jsonDecode(raw) as Map<String, dynamic>;
       final method = msg['method'] as String?;
@@ -915,8 +920,11 @@ void main() {
       overridePersona: persona,
     );
     expect(taskResult, 'Microsoft (MSFT) is currently \$442.10 USD.');
-    expect(taskAi.userPrompts.length, 2);
-    expect(taskAi.userPrompts[1], contains('PREVIOUS ACTION RESULT'));
-    expect(taskAi.userPrompts[1], contains('442.1'));
+    final stepPrompts = taskAi.userPrompts
+        .where((p) => p.contains('CURRENT SCREEN TEXT DUMP:'))
+        .toList();
+    expect(stepPrompts.length, 2);
+    expect(stepPrompts[1], contains('PREVIOUS ACTION RESULT'));
+    expect(stepPrompts[1], contains('442.1'));
   });
 }
