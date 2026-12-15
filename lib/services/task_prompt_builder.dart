@@ -300,17 +300,17 @@ Available actions:
 - done: {} - Task is complete
 
 Rules:
-- You will receive a TEXT DUMP of the accessibility tree containing exact text strings and center coordinates.
-- ALWAYS use the text dump to decide your next action.
-- If you need to click something, prefer using `click_text`. If the element does not have text, use `click_at` with the coordinates provided in the text dump.
+- FIRST evaluate whether any MCP EXTERNAL TOOL (`mcp__*`, resources, prompts) or NATIVE TOOL listed below can fulfill the task directly; prefer direct tool calls over UI tapping or Chrome/Google web search.
+- You will receive a TEXT DUMP of the accessibility tree containing exact text strings and center coordinates for on-screen navigation.
+- Use the text dump whenever UI interaction is needed. If the element does not have text, use `click_at` with the coordinates provided in the text dump; otherwise prefer `click_text`.
 - When typing in a search box, you MUST click it first, wait a step, and THEN type.
 - After typing a search query, use `press_enter` once. If the screen does not change, click the exact visible suggestion text. Do not repeat the same submit action more than twice.
 - Never scroll or swipe more than three times in a row. After three scrolls, choose the best visible result or take a different action instead of continuing to browse indefinitely.
 - Set is_complete=true ONLY when the task is fully done.
 - Once a message has been typed and Send is clicked, NEVER click Send or a Voice/Mic button again — immediately return {"action": "done", "is_complete": true}.
-- When finishing an informational/reading task (e.g., summarizing messages, reading emails, checking values on screen), include the complete extracted details in "final_response".
+- When finishing an informational/reading task (e.g., summarizing messages, reading emails, returning live MCP tool results, checking values on screen), include the complete extracted details in "final_response".
 - If you need to find something by scrolling, scroll and then check the screen again.
-- If you need to open an app (like Wikipedia, Spotify, etc.) and you cannot find it after a couple of scrolls, ASSUME it is not installed. Immediately open Chrome or Google to search for the info on the web instead.
+- ONLY when NO NATIVE or MCP EXTERNAL TOOL covers the request, and a requested app cannot be found after a couple of scrolls, open Chrome or Google to search on the web as a last resort.
 - If stuck after 3 attempts, set is_complete=true and explain in reasoning.
 - Keep reasoning very brief (1 sentence)
 ''';
@@ -320,13 +320,30 @@ Rules:
   static String buildTaskSystemPrompt({
     required AgentToolRegistry toolRegistry,
     required TaskOriginContext origin,
+    AgentPersona? persona,
     bool includeNotifyUser = false,
     bool includeAskHuman = false,
     String? hitlChannelLabel,
   }) {
     final buf = StringBuffer(baseTaskSystemPrompt);
     buf.writeln();
-    buf.writeln(toolRegistry.buildTaskLoopToolsPrompt(origin: origin));
+    buf.writeln(
+      toolRegistry.buildTaskLoopToolsPrompt(origin: origin, persona: persona),
+    );
+    if (persona != null &&
+        toolRegistry.hasEligibleMcpCapabilities(persona: persona, origin: origin)) {
+      buf.writeln();
+      buf.writeln('PERSONA MCP PRIORITY BRIEFING ("${persona.name}"):');
+      buf.writeln(
+        '- Active persona "${persona.name}" has external MCP tools enabled above. ALWAYS check matching `mcp__*` tools FIRST before opening Chrome/Google Search or tapping UI.',
+      );
+      if (persona.mcpUsageGuidance != null &&
+          persona.mcpUsageGuidance!.trim().isNotEmpty) {
+        buf.writeln(
+          '- Custom MCP usage guidance: ${persona.mcpUsageGuidance!.trim()}',
+        );
+      }
+    }
     if (!includeNotifyUser && !includeAskHuman) {
       return buf.toString();
     }

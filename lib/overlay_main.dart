@@ -19,6 +19,7 @@ import 'services/persona_memory_service.dart';
 import 'services/persona_router_service.dart';
 import 'services/custom_skill_service.dart';
 import 'services/hitl_settings_service.dart';
+import 'services/mcp_server_service.dart';
 import 'services/routine_service.dart';
 import 'services/snapshot_settings_service.dart';
 import 'models/agent_tool.dart';
@@ -153,6 +154,7 @@ class _OverlayAppState extends State<OverlayApp> {
       await RoutineService().init();
       await HitlSettingsService().init(forceReload: true);
       await SnapshotSettingsService().init(forceReload: true);
+      await McpServerService().init(forceReload: true);
       await PersonaMemoryService()
           .loadMemory(PersonaService().getActivePersona().id);
     } catch (e) {
@@ -229,6 +231,7 @@ class _OverlayAppState extends State<OverlayApp> {
     await _servicesReady;
     await HitlSettingsService().init(forceReload: true);
     await SnapshotSettingsService().init(forceReload: true);
+    await McpServerService().init(forceReload: true);
     if (!await _screenService.waitUntilReady()) {
       if (mounted) {
         final errorMessage = ChatMessage(

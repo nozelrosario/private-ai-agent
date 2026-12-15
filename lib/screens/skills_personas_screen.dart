@@ -860,7 +860,12 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
                 child: Row(children: [
                   Icon(Icons.upload_file_rounded, size: 18),
                   SizedBox(width: 8),
-                  Text('Export Bundle...'),
+                  Flexible(
+                    child: Text(
+                      'Export Bundle...',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
                 ]),
               ),
               const PopupMenuItem(
@@ -868,7 +873,12 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
                 child: Row(children: [
                   Icon(Icons.download_for_offline_rounded, size: 18),
                   SizedBox(width: 8),
-                  Text('Import Bundle...'),
+                  Flexible(
+                    child: Text(
+                      'Import Bundle...',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
                 ]),
               ),
               const PopupMenuDivider(),
@@ -878,7 +888,12 @@ class _SkillsPersonasScreenState extends State<SkillsPersonasScreen>
                   Icon(Icons.restore_rounded,
                       size: 18, color: palette.warningFg),
                   const SizedBox(width: 8),
-                  const Text('Reset All Defaults'),
+                  const Flexible(
+                    child: Text(
+                      'Reset All Defaults',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
                 ]),
               ),
             ],

@@ -2,9 +2,11 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import '../models/agent_persona.dart';
 import '../models/custom_skill.dart';
+import '../models/mcp_server.dart';
 import '../utils/json_helpers.dart';
 import 'ai_service.dart';
 import 'custom_skill_service.dart';
+import 'mcp_server_service.dart';
 import 'persona_service.dart';
 import 'task_history_logger.dart';
 
@@ -148,6 +150,23 @@ class LlmComposerService {
   Map<String, dynamic> _buildCatalogContext() {
     final skills = _skillService.getAllSkills(includeDisabled: true);
     final personas = _personaService.getAllPersonas();
+    final mcpService = McpServerService();
+    final mcpServers = mcpService.mcpEnabled
+        ? mcpService.servers
+            .where((s) => s.isEnabled)
+            .map((s) => {
+                  'id': s.id,
+                  'slug': s.slug,
+                  'name': s.name,
+                  'expose_globally': s.exposeGlobally,
+                  'tools': s.cachedTools
+                      .where((t) => !s.disabledToolNames.contains(t.name))
+                      .take(25)
+                      .map((t) => mcpService.exposedNameFor(s, t.name))
+                      .toList(),
+                })
+            .toList()
+        : const <Map<String, dynamic>>[];
 
     return {
       'existing_skills': skills
@@ -173,8 +192,12 @@ class LlmComposerService {
                 'name': p.name,
                 'description': _truncateText(p.description, 180),
                 'assigned_skill_ids': p.assignedSkillIds,
+                'mcp_scope_mode': p.mcpScopeMode.storageValue,
+                if (p.allowedMcpServerIds != null)
+                  'allowed_mcp_server_ids': p.allowedMcpServerIds,
               })
           .toList(),
+      if (mcpServers.isNotEmpty) 'available_mcp_servers': mcpServers,
     };
   }
 
@@ -550,6 +573,27 @@ Return an improved version of this persona in the standard JSON response format 
           fallbackPrefix: 'persona_${DateTime.now().millisecondsSinceEpoch}',
         );
 
+    final rawScopeMode =
+        JsonHelpers.asOptionalText(rawPersona['mcp_scope_mode']);
+    final rawAllowedServers = rawPersona['allowed_mcp_server_ids'] != null
+        ? JsonHelpers.asStringList(rawPersona['allowed_mcp_server_ids'])
+        : null;
+    final rawAllowedTools = rawPersona['allowed_mcp_tools'] != null
+        ? JsonHelpers.asStringList(rawPersona['allowed_mcp_tools'])
+        : null;
+    final knownServerIds =
+        McpServerService().servers.map((s) => s.id).toSet();
+    final filteredServers = rawAllowedServers
+        ?.where((id) => knownServerIds.contains(id))
+        .toSet()
+        .toList();
+    final scopeMode = rawScopeMode != null
+        ? McpPersonaScopeMode.fromStorage(rawScopeMode)
+        : (((filteredServers?.isNotEmpty ?? false) ||
+                (rawAllowedTools?.isNotEmpty ?? false))
+            ? McpPersonaScopeMode.custom
+            : McpPersonaScopeMode.inheritGlobal);
+
     final persona = AgentPersona(
       id: id,
       name: JsonHelpers.asOptionalText(rawPersona['name']) ?? 'AI Persona',
@@ -563,6 +607,11 @@ Return an improved version of this persona in the standard JSON response format 
       draftOfPersonaId: draftOfPersonaId,
       enhancementRationale: draftOfPersonaId != null ? rationale : null,
       memoryConfig: fallbackMemoryConfig ?? const PersonaMemoryConfig(),
+      mcpScopeMode: scopeMode,
+      allowedMcpServerIds: filteredServers,
+      allowedMcpTools: rawAllowedTools,
+      mcpUsageGuidance:
+          JsonHelpers.asTextBlock(rawPersona['mcp_usage_guidance']),
     );
 
     final duplicates = _parseDuplicateWarnings(
@@ -805,7 +854,7 @@ STRICT RESPONSE FORMAT (JSON ONLY, NO MARKDOWN):
 }
 
 RULES:
-1. NEVER invent non-canonical action_type_hint values. Use ONLY canonical values: UI actions (open_app, click_text, click_at, type_text, press_enter, scroll, swipe, press_back, press_home, wait), native tools (take_photo, record_audio, toggle_flashlight, take_screenshot, list_files, read_file, write_file, delete_file, query_media, deliver_media, get_device_status, get_location, clipboard_read, clipboard_write, read_notifications, read_sms, read_call_log, list_installed_apps, search_contact, create_contact, set_volume, set_brightness, set_alarm, set_timer, toggle_wifi, toggle_bluetooth, set_ringer_mode, set_dnd, run_adb_command), or composition (use_skill, custom). Prefer native device/file/camera tools over brittle UI tapping whenever available.
+1. NEVER invent non-canonical action_type_hint values. Use ONLY canonical values: UI actions (open_app, click_text, click_at, type_text, press_enter, scroll, swipe, press_back, press_home, wait), native tools (take_photo, record_audio, toggle_flashlight, take_screenshot, list_files, read_file, write_file, delete_file, query_media, deliver_media, get_device_status, get_location, clipboard_read, clipboard_write, read_notifications, read_sms, read_call_log, list_installed_apps, search_contact, create_contact, set_volume, set_brightness, set_alarm, set_timer, toggle_wifi, toggle_bluetooth, set_ringer_mode, set_dnd, run_adb_command), MCP tools explicitly listed in available_mcp_servers (mcp__<server_slug>__<tool_name>, mcp_list_resources, mcp_read_resource, mcp_list_prompts, mcp_get_prompt), or composition (use_skill, custom). Prefer native or MCP tools over brittle UI tapping whenever available.
 2. Reuse existing skills with "use_skill" + "referenced_skill_id" whenever a sub-task is already covered in existing_skills.
 3. Keep "requires_confirmation": false by default on all steps; set "requires_confirmation": true ONLY when the user explicitly requests a confirmation checkpoint or an existing skill being enhanced already enables it.
 4. Parameterize user-specific inputs with {variable_name} placeholders matching declared parameters.
@@ -824,6 +873,10 @@ STRICT RESPONSE FORMAT (JSON ONLY, NO MARKDOWN):
     "avatar_icon": "smart_toy|chat|settings_suggest|play_circle_filled|account_balance|shopping_cart|work|star",
     "system_prompt_modifier": "Actionable instructions governing tone, verification rules, and safety boundaries",
     "assigned_skill_ids": ["existing_or_proposed_skill_id"],
+    "mcp_scope_mode": "inheritGlobal|custom|none",
+    "allowed_mcp_server_ids": [],
+    "allowed_mcp_tools": [],
+    "mcp_usage_guidance": "Optional rule telling this persona when to call attached MCP tools directly instead of opening a browser",
     "temperature_override": 0.7
   },
   "proposed_new_skills": [

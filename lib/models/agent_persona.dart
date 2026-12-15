@@ -1,4 +1,5 @@
 import '../utils/json_helpers.dart';
+import 'mcp_server.dart';
 
 class PersonaMemoryConfig {
   final bool enabled;
@@ -99,6 +100,10 @@ class AgentPersona {
   final String? enhancementRationale; // Summary of AI audit/improvements
   final Map<String, dynamic>? previousVersionSnapshot; // One-step rollback backup
   final PersonaMemoryConfig memoryConfig;
+  final McpPersonaScopeMode mcpScopeMode;
+  final List<String>? allowedMcpServerIds;
+  final List<String>? allowedMcpTools;
+  final String? mcpUsageGuidance;
 
   AgentPersona({
     required this.id,
@@ -113,6 +118,10 @@ class AgentPersona {
     this.enhancementRationale,
     this.previousVersionSnapshot,
     this.memoryConfig = const PersonaMemoryConfig(),
+    this.mcpScopeMode = McpPersonaScopeMode.inheritGlobal,
+    this.allowedMcpServerIds,
+    this.allowedMcpTools,
+    this.mcpUsageGuidance,
   });
 
   bool get isDraft =>
@@ -129,6 +138,12 @@ class AgentPersona {
         'is_default': isDefault,
         'temperature_override': temperatureOverride,
         'memory_config': memoryConfig.toJson(),
+        'mcp_scope_mode': mcpScopeMode.storageValue,
+        if (allowedMcpServerIds != null)
+          'allowed_mcp_server_ids': allowedMcpServerIds,
+        if (allowedMcpTools != null) 'allowed_mcp_tools': allowedMcpTools,
+        if (mcpUsageGuidance != null && mcpUsageGuidance!.trim().isNotEmpty)
+          'mcp_usage_guidance': mcpUsageGuidance,
         if (draftOfPersonaId != null && draftOfPersonaId!.trim().isNotEmpty)
           'draft_of_persona_id': draftOfPersonaId,
         if (enhancementRationale != null &&
@@ -144,6 +159,25 @@ class AgentPersona {
         JsonHelpers.asTextBlock(json['enhancement_rationale']);
     final rawSnapshot = json['previous_version_snapshot'];
     final rawMemoryConfig = json['memory_config'];
+
+    final hasAllowedServers = json.containsKey('allowed_mcp_server_ids') &&
+        json['allowed_mcp_server_ids'] != null;
+    final hasAllowedTools = json.containsKey('allowed_mcp_tools') &&
+        json['allowed_mcp_tools'] != null;
+    final parsedServers = hasAllowedServers
+        ? JsonHelpers.asStringList(json['allowed_mcp_server_ids'])
+        : null;
+    final parsedTools = hasAllowedTools
+        ? JsonHelpers.asStringList(json['allowed_mcp_tools'])
+        : null;
+
+    final rawScopeMode = JsonHelpers.asOptionalText(json['mcp_scope_mode']);
+    final resolvedScopeMode = rawScopeMode != null
+        ? McpPersonaScopeMode.fromStorage(rawScopeMode)
+        : (((parsedServers?.isNotEmpty ?? false) ||
+                (parsedTools?.isNotEmpty ?? false))
+            ? McpPersonaScopeMode.custom
+            : McpPersonaScopeMode.inheritGlobal);
 
     return AgentPersona(
       id: JsonHelpers.asOptionalText(json['id']) ??
@@ -168,6 +202,11 @@ class AgentPersona {
               Map<String, dynamic>.from(rawMemoryConfig),
             )
           : const PersonaMemoryConfig(),
+      mcpScopeMode: resolvedScopeMode,
+      allowedMcpServerIds: parsedServers,
+      allowedMcpTools: parsedTools,
+      mcpUsageGuidance:
+          JsonHelpers.asTextBlock(json['mcp_usage_guidance']),
     );
   }
 
@@ -188,6 +227,13 @@ class AgentPersona {
     Map<String, dynamic>? previousVersionSnapshot,
     bool clearPreviousVersionSnapshot = false,
     PersonaMemoryConfig? memoryConfig,
+    McpPersonaScopeMode? mcpScopeMode,
+    List<String>? allowedMcpServerIds,
+    bool clearAllowedMcpServerIds = false,
+    List<String>? allowedMcpTools,
+    bool clearAllowedMcpTools = false,
+    String? mcpUsageGuidance,
+    bool clearMcpUsageGuidance = false,
   }) {
     return AgentPersona(
       id: id ?? this.id,
@@ -210,6 +256,16 @@ class AgentPersona {
           ? null
           : (previousVersionSnapshot ?? this.previousVersionSnapshot),
       memoryConfig: memoryConfig ?? this.memoryConfig,
+      mcpScopeMode: mcpScopeMode ?? this.mcpScopeMode,
+      allowedMcpServerIds: clearAllowedMcpServerIds
+          ? null
+          : (allowedMcpServerIds ?? this.allowedMcpServerIds),
+      allowedMcpTools: clearAllowedMcpTools
+          ? null
+          : (allowedMcpTools ?? this.allowedMcpTools),
+      mcpUsageGuidance: clearMcpUsageGuidance
+          ? null
+          : (mcpUsageGuidance ?? this.mcpUsageGuidance),
     );
   }
 }

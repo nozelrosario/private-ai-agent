@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
+import 'mcp_auth_provider.dart';
 import 'task_snapshot_service.dart';
 
 class TaskHistoryLogger {
@@ -24,6 +25,22 @@ class TaskHistoryLogger {
     return File('${directory.path}/task_history.jsonl');
   }
 
+  static dynamic _scrubValue(dynamic value) {
+    if (value is String) {
+      return McpSecretRedactor.scrubText(value);
+    }
+    if (value is List) {
+      return value.map(_scrubValue).toList();
+    }
+    if (value is Map) {
+      return {
+        for (final entry in value.entries)
+          entry.key.toString(): _scrubValue(entry.value),
+      };
+    }
+    return value;
+  }
+
   /// Appends a task execution record to the history file and prunes snapshot
   /// folders for any evicted entries past the 100-entry limit.
   static Future<void> logTask(
@@ -37,13 +54,14 @@ class TaskHistoryLogger {
     try {
       final file = await _localFile;
 
+      final scrubbedTrace = trace.map(_scrubValue).toList();
       final data = {
         if (runId != null && runId.isNotEmpty) "run_id": runId,
-        "goal": goal.trim(),
+        "goal": McpSecretRedactor.scrubText(goal.trim()),
         "status": status, // "Success", "Failed", "Cancelled"
         "total_tokens": totalTokens,
         "steps_taken": steps,
-        "trace": trace,
+        "trace": scrubbedTrace,
         "timestamp": DateTime.now().toIso8601String(),
       };
 

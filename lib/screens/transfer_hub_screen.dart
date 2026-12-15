@@ -971,6 +971,56 @@ class _TransferHubScreenState extends State<TransferHubScreen>
                   ),
                 ],
 
+                Builder(builder: (context) {
+                  final missingMcp =
+                      _transferService.findMissingMcpRequirements(plan);
+                  if (missingMcp.isEmpty) return const SizedBox.shrink();
+                  return Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: Colors.deepOrange.withOpacity(0.12),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                            color: Colors.deepOrange.withOpacity(0.45)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Row(
+                            children: [
+                              Icon(Icons.extension_off_rounded,
+                                  color: Colors.deepOrange, size: 18),
+                              SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'Missing Local MCP Servers / Tools',
+                                  style: TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 13),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          ...missingMcp.take(5).map((req) => Text(
+                                req.toolName == '*'
+                                    ? '• ${req.sourceName} requires MCP server "${req.serverName}" (slug: ${req.serverSlug})'
+                                    : '• ${req.sourceName} requires ${req.serverSlug}/${req.toolName}',
+                                style: const TextStyle(fontSize: 11.5),
+                              )),
+                          if (missingMcp.length > 5)
+                            Text(
+                              '... and ${missingMcp.length - 5} more MCP requirement(s). Configure in Settings -> MCP Servers.',
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                        ],
+                      ),
+                    ),
+                  );
+                }),
+
                 if (_missingTriggerPerms.isNotEmpty) ...[
                   const SizedBox(height: 10),
                   Container(

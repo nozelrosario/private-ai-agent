@@ -24,6 +24,7 @@ Welcome to the **PrivateAgent** Knowledge Base. This documentation serves as the
    - Dual-Channel CI/CD Build & Signing Pipeline
    - Native Device/File Tools (`AgentToolRegistry`) & Origin-Channel Media Delivery (#34)
    - Opt-In Visual Step Snapshots & Local Golden Regression Suite (#37)
+   - MCP Client Integration & Safety Pipeline (#38)
 3. **[CI/CD & Dual-Channel Release Guide](docs/CI_CD_RELEASE_GUIDE.md)**
    - Dual-Channel Product Flavors (`stable` vs `beta`) & Side-by-Side Coexistence
    - Automatic & Manual (`workflow_dispatch`) Build Triggers
@@ -38,6 +39,8 @@ Welcome to the **PrivateAgent** Knowledge Base. This documentation serves as the
    - [Unified Native Phone, Hardware & Scoped File System Tools + Origin Delivery (#34)](docs/ISSUE_34_DEVICE_TOOLS_AND_DELIVERY_PLAN.md)
    - [Visual Step Thumbnails, Bounds Inspector & Local Golden Regression Suite (#37)](docs/ISSUE_37_VISUAL_SNAPSHOTS_AND_GOLDEN_SUITE_PLAN.md)
    - [Issue #37 EGM Review Decisions & Architectural Notes](docs/ISSUE_37_REVIEW_NOTES.md)
+   - [MCP Client Support in AgentToolRegistry (#38)](docs/ISSUE_38_MCP_CLIENT_PLAN.md)
+   - [Issue #38 EGM Review Decisions & Architectural Notes](docs/ISSUE_38_REVIEW_NOTES.md)
 
 ---
 
@@ -126,16 +129,18 @@ private-ai-agent/
 │   ├── ISSUE_14_SCALABLE_TRIGGERS_PLAN.md   # Issue #14 specification
 │   ├── ISSUE_34_DEVICE_TOOLS_AND_DELIVERY_PLAN.md # Issue #34 specification
 │   ├── ISSUE_37_VISUAL_SNAPSHOTS_AND_GOLDEN_SUITE_PLAN.md # Issue #37 architecture & implementation plan
-│   └── ISSUE_37_REVIEW_NOTES.md             # Issue #37 EGM review notes & rejected alternatives
+│   ├── ISSUE_37_REVIEW_NOTES.md             # Issue #37 EGM review notes & rejected alternatives
+│   ├── ISSUE_38_MCP_CLIENT_PLAN.md          # Issue #38 MCP client architecture & implementation plan
+│   └── ISSUE_38_REVIEW_NOTES.md             # Issue #38 EGM review notes & design rationale
 ├── lib/
 │   ├── main.dart                            # App & overlay entrypoints, theme & AgentRuntimeService boot
 │   ├── overlay_main.dart                    # Floating overlay isolate UI & task runner
 │   ├── config/
 │   │   ├── feature_flags.dart               # Compile-time toggles (floatingOverlayEnabled)
 │   │   └── flavor_config.dart               # Runtime stable/beta package & label resolution
-│   ├── models/                              # 13 data models (Actions, Tools/Origin, Personas, Skills, Golden Tests, HITL, Memory, Triggers, Bundles)
-│   ├── screens/                             # 12 UI screens (Home, Onboarding, Settings + SAF/Snapshots, About, Hub, Studios, 4-tab Workbench, History Inspector, etc.)
-│   ├── services/                            # 41 services (AI, AgentToolRegistry, SnapshotSettings/TaskSnapshot, GoldenTest/Evaluation, Prompts, DeviceTools, Queue, HITL, Memory, Telegram, etc.)
+│   ├── models/                              # 14 data models (Actions, Tools/Origin, Personas, Skills, Golden Tests, HITL, MCP Servers, Memory, Triggers, Bundles)
+│   ├── screens/                             # 15 UI screens (Home, Onboarding, Settings + SAF/Snapshots, MCP Servers + Inspector, About, Hub, Studios, 4-tab Workbench, History Inspector, etc.)
+│   ├── services/                            # 44 services (AI, AgentToolRegistry, McpClient/Server/Auth, SnapshotSettings/TaskSnapshot, GoldenTest/Evaluation, Prompts, DeviceTools, Queue, HITL, Memory, Telegram, etc.)
 │   ├── utils/
 │   │   └── json_helpers.dart                # Defensive type coercion for LLM/persisted JSON
 │   └── widgets/
@@ -144,7 +149,7 @@ private-ai-agent/
 │       ├── installed_app_picker_dialog.dart # Shared searchable multi-app & manual package selector
 │       └── message_bubble.dart              # Markdown chat bubbles with persona badge & media attachments
 ├── local_plugins/                           # Vendored flutter_overlay_window & agent_native scaffold
-├── test/                                    # 16 unit & widget test suites (187 tests)
+├── test/                                    # 21 unit & widget test suites
 └── pubspec.yaml                             # App version (1.2.0+2034), Dart SDK ^3.10.3 & dependencies
 ```
 

@@ -46,6 +46,10 @@ class SkillActionTypes {
   static const String setRingerMode = 'set_ringer_mode';
   static const String setDnd = 'set_dnd';
   static const String runAdbCommand = 'run_adb_command';
+  static const String mcpListResources = 'mcp_list_resources';
+  static const String mcpReadResource = 'mcp_read_resource';
+  static const String mcpListPrompts = 'mcp_list_prompts';
+  static const String mcpGetPrompt = 'mcp_get_prompt';
   static const String useSkill = 'use_skill';
   static const String custom = 'custom';
 
@@ -91,6 +95,10 @@ class SkillActionTypes {
     setRingerMode,
     setDnd,
     runAdbCommand,
+    mcpListResources,
+    mcpReadResource,
+    mcpListPrompts,
+    mcpGetPrompt,
     useSkill,
     custom,
   ];
@@ -126,10 +134,16 @@ class SkillActionTypes {
   };
 
   /// Normalizes legacy or loosely-formatted actionTypeHint values into the
-  /// canonical TaskExecutor vocabulary.
+  /// canonical TaskExecutor vocabulary while preserving dynamic `mcp__*`
+  /// tool identifiers verbatim.
   static String? normalize(String? raw) {
     if (raw == null) return null;
-    final cleaned = raw.trim().toLowerCase().replaceAll('-', '_').replaceAll(' ', '_');
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    if (trimmed.startsWith('mcp__')) {
+      return trimmed;
+    }
+    final cleaned = trimmed.toLowerCase().replaceAll('-', '_').replaceAll(' ', '_');
     if (cleaned.isEmpty) return null;
     if (_legacyAliases.containsKey(cleaned)) {
       return _legacyAliases[cleaned]!;
@@ -142,7 +156,16 @@ class SkillActionTypes {
 
   /// Human-readable label for UI chips and dropdowns.
   static String label(String? raw) {
-    switch (normalize(raw)) {
+    final normalized = normalize(raw);
+    if (normalized != null && normalized.startsWith('mcp__')) {
+      final rest = normalized.substring(5);
+      final sep = rest.indexOf('__');
+      if (sep > 0) {
+        return 'MCP: ${rest.substring(0, sep)} / ${rest.substring(sep + 2)}';
+      }
+      return normalized;
+    }
+    switch (normalized) {
       case openApp:
         return 'Open App';
       case clickText:
@@ -225,6 +248,14 @@ class SkillActionTypes {
         return 'Do Not Disturb';
       case runAdbCommand:
         return 'ADB Command';
+      case mcpListResources:
+        return 'MCP List Resources';
+      case mcpReadResource:
+        return 'MCP Read Resource';
+      case mcpListPrompts:
+        return 'MCP List Prompts';
+      case mcpGetPrompt:
+        return 'MCP Get Prompt';
       case useSkill:
         return 'Reuse Skill';
       case custom:

@@ -11,6 +11,7 @@ import 'custom_skill_service.dart';
 import 'hardware_settings_service.dart';
 import 'hitl_settings_service.dart';
 import 'in_app_hitl_service.dart';
+import 'mcp_server_service.dart';
 import 'persona_memory_service.dart';
 import 'persona_service.dart';
 import 'routine_ledger_service.dart';
@@ -131,6 +132,11 @@ class AgentRuntimeService {
       unawaited(TaskSnapshotService().pruneByPolicy());
     } catch (e) {
       developer.log('SnapshotSettingsService init error: $e', name: 'PrivateAgent');
+    }
+    try {
+      await McpServerService().init(forceReload: true);
+    } catch (e) {
+      developer.log('McpServerService init error: $e', name: 'PrivateAgent');
     }
 
     TaskExecutor? activeRoutineExecutor;
