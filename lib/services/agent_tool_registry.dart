@@ -377,9 +377,14 @@ CHANNEL DELIVERY RULES:
       }
       buf.writeln(def.toPromptLine());
     }
+    final mcpMentions = [
+      '`mcp__*`',
+      if (mcpSection.contains('mcp_read_resource')) '`mcp_read_resource`',
+      if (mcpSection.contains('mcp_get_prompt')) '`mcp_get_prompt`',
+    ].join(', ');
     buf.writeln(
       '\nTool Usage Guidance:\n'
-      '- TOOL-FIRST PRIORITY: Before opening any app or web browser (Chrome/Google), ALWAYS check whether an MCP EXTERNAL TOOL (`mcp__*`, `mcp_read_resource`, `mcp_get_prompt`) or NATIVE TOOL above covers the request directly.\n'
+      '- TOOL-FIRST PRIORITY: Before opening any app or web browser (Chrome/Google), ALWAYS check whether ${mcpSection.isNotEmpty ? "an MCP EXTERNAL TOOL ($mcpMentions) or " : ""}a NATIVE TOOL above covers the request directly.\n'
       '- ${mcpSection.isNotEmpty ? "MCP tools are available for this task: prefer calling a matching `mcp__*` tool directly as `\"action\"` instead of opening Chrome/Google Search. Note: `[askHuman]` tools automatically ask the user to confirm and remain valid to call; once a tool returns results, inspect `PREVIOUS ACTION RESULT` and respond with `\"action\": \"done\", \"is_complete\": true, \"final_response\": \"...\"` (or set `is_complete: true` on a single terminal tool call)." : "Prefer direct native tools (`take_photo`, `list_files`, `read_file`, `write_file`, `query_media`, `deliver_media`, `get_device_status`, `read_notifications`, `read_sms`, `get_location`, `toggle_flashlight`, etc.) instead of fragile UI tapping whenever a native tool covers the request."}\n'
       '- Immediately after `take_photo`, `record_audio`, or `take_screenshot`, call `deliver_media` with `{"path": "latest_capture"}` to send it back to the user on ${origin?.channelLabel ?? "the current channel"}.\n'
       '- If `take_photo` fails with PERMISSION_DENIED or hardware restriction, you may fall back to `open_app` ("Camera"), snap the shutter, then call `query_media` (`media_type="photo"`, `latest=true`) + `deliver_media`.',
