@@ -327,5 +327,12 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Linear'), findsOneWidget);
+    expect(find.text('1 MCP tools active now'), findsOneWidget);
+
+    final autoFillBtn = find.text('Auto-Fill');
+    await tester.ensureVisible(autoFillBtn);
+    await tester.tap(autoFillBtn);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('mcp__linear__list_issues'), findsWidgets);
   });
 }

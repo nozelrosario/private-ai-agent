@@ -16,6 +16,7 @@ import 'agent_tool_registry.dart';
 import 'ai_service.dart';
 import 'custom_skill_service.dart';
 import 'hitl_settings_service.dart';
+import 'mcp_server_service.dart';
 import 'persona_memory_service.dart';
 import 'persona_router_service.dart';
 import 'persona_service.dart';
@@ -1334,8 +1335,10 @@ class TelegramService {
       }
 
       // 9. Build Persona Ecosystem Context & Memory
+      await McpServerService().init();
+      final telegramOrigin = TaskOriginContext.telegram(chatId: chatId);
       final originDirective = AgentToolRegistry.buildOriginDirective(
-        TaskOriginContext.telegram(chatId: chatId),
+        telegramOrigin,
       );
       final personaSkillsCtx = _buildEcosystemContext(chosenPersona);
       final ecosystemContext = personaSkillsCtx.isNotEmpty
@@ -1351,6 +1354,8 @@ class TelegramService {
       final aiResponse = await _racePreQueue(
         _aiService.sendMessage(
           decision.effectiveQuery,
+          persona: chosenPersona,
+          origin: telegramOrigin,
           systemPromptAppendix: chosenPersona.systemPromptModifier,
           temperatureOverride: chosenPersona.temperatureOverride,
           memoryContext: memoryContext,

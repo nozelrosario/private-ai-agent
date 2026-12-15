@@ -246,6 +246,11 @@ class EvaluationService {
             : _formatPersonaMcpScope(original),
         _formatPersonaMcpScope(candidate),
       ),
+      _fieldDiff(
+        'MCP Usage Guidance',
+        original?.mcpUsageGuidance ?? '—',
+        candidate.mcpUsageGuidance ?? '—',
+      ),
     ];
 
     final origSet = original?.assignedSkillIds.toSet() ?? <String>{};

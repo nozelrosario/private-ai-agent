@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:developer' as developer;
+import 'package:flutter/foundation.dart';
 import 'ai_service.dart';
 import 'screen_automation_service.dart';
 import 'app_launcher_service.dart';
@@ -487,6 +488,66 @@ class TaskExecutor {
     return TaskOriginContext.homeChat();
   }
 
+  String _buildPersonaPromptModifier(
+    AgentPersona persona, {
+    required bool hasEligibleMcp,
+  }) {
+    final buf = StringBuffer();
+    if (persona.systemPromptModifier.trim().isNotEmpty) {
+      buf.writeln('\nPERSONA INSTRUCTIONS (${persona.name}):');
+      buf.writeln(persona.systemPromptModifier.trim());
+    }
+    if (hasEligibleMcp &&
+        persona.mcpUsageGuidance != null &&
+        persona.mcpUsageGuidance!.trim().isNotEmpty) {
+      buf.writeln('\nPERSONA MCP USAGE RULES (${persona.name}):');
+      buf.writeln(persona.mcpUsageGuidance!.trim());
+    }
+    return buf.toString();
+  }
+
+  static bool _shouldBypassSkillReplayForMcp(
+    SavedSkill skill, {
+    required bool hasEligibleMcp,
+  }) {
+    if (!hasEligibleMcp) return false;
+    final hasDynamicStep = skill.steps.any(
+      (s) => AgentToolRegistry.isDynamicTool(s.action),
+    );
+    if (hasDynamicStep) return false;
+    for (final step in skill.steps) {
+      if (step.action == 'open_app') {
+        final app = (step.params['app_name']?.toString() ?? '').toLowerCase();
+        if (app.contains('chrome') ||
+            app.contains('google') ||
+            app.contains('browser') ||
+            app.contains('firefox') ||
+            app.contains('edge') ||
+            app.contains('safari')) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  @visibleForTesting
+  static bool shouldBypassSkillReplayForMcpForTest(
+    SavedSkill skill, {
+    required bool hasEligibleMcp,
+  }) =>
+      _shouldBypassSkillReplayForMcp(skill, hasEligibleMcp: hasEligibleMcp);
+
+  @visibleForTesting
+  List<ActionStep>? getNavigationShortcutForTest(
+    String goal, {
+    bool allowGenericBrowserShortcut = true,
+  }) =>
+      _getNavigationShortcut(
+        goal,
+        allowGenericBrowserShortcut: allowGenericBrowserShortcut,
+      );
+
   String _buildTaskSystemPrompt({AgentPersona? persona}) {
     return TaskPromptBuilder.buildTaskSystemPrompt(
       toolRegistry: _toolRegistry,
@@ -566,9 +627,6 @@ class TaskExecutor {
         (PersonaService().isAutoPersonaMode
             ? PersonaService().getDefaultFallbackPersona()
             : PersonaService().getActivePersona());
-    final personaModifier = effectivePersona.systemPromptModifier.trim().isNotEmpty
-        ? '\nPERSONA INSTRUCTIONS (${effectivePersona.name}):\n${effectivePersona.systemPromptModifier.trim()}\n'
-        : '';
 
     await ScreenAutomationService.logToNative(
       "[TaskExecutor] executeTask() CALLED with goal: $userGoal (sandbox=$isSandboxMode, persona=${effectivePersona.id})",
@@ -593,6 +651,14 @@ class TaskExecutor {
 
     await SnapshotSettingsService().init();
     await McpServerService().init();
+    final hasEligibleMcp = _toolRegistry.hasEligibleMcpCapabilities(
+      persona: effectivePersona,
+      origin: _effectiveOriginContext,
+    );
+    final personaModifier = _buildPersonaPromptModifier(
+      effectivePersona,
+      hasEligibleMcp: hasEligibleMcp,
+    );
     final visual = _RunVisualTracker(
       runId: (runId != null && runId.isNotEmpty)
           ? runId
@@ -666,10 +732,16 @@ class TaskExecutor {
         }
       }
 
-      // Check skill memory first (bypassed during sandbox evaluation runs)
+      // Check skill memory first (bypassed during sandbox runs or when a
+      // cached browser macro would shadow newly enabled MCP tools).
       final savedSkill =
           isSandboxMode ? null : await _skillMemory.findSkill(userGoal);
-      if (savedSkill != null && savedSkill.isReliable) {
+      if (savedSkill != null &&
+          savedSkill.isReliable &&
+          !_shouldBypassSkillReplayForMcp(
+            savedSkill,
+            hasEligibleMcp: hasEligibleMcp,
+          )) {
         _report(
           'Found saved skill! Replaying ${savedSkill.steps.length} steps...',
         );
@@ -737,7 +809,10 @@ class TaskExecutor {
       // Smart pre-launch shortcuts: execute common UI sequences without LLM
       // Skipped when executing a Custom Skill recipe, sandbox run, or without Accessibility.
       final shortcut = (_hasAccessibility && activeRecipe == null && !isSandboxMode)
-          ? _getNavigationShortcut(userGoal)
+          ? _getNavigationShortcut(
+              userGoal,
+              allowGenericBrowserShortcut: !hasEligibleMcp,
+            )
           : null;
       String lastAction = '';
       String lastExactActionKey = '';
@@ -955,12 +1030,16 @@ class TaskExecutor {
         if (_cancelled) return 'Task cancelled.';
         final memoryBlock = memoryContext.isNotEmpty ? '\n$memoryContext\n' : '';
 
+        final stepQuestion = hasEligibleMcp
+            ? 'Step ${step + 1}/${_aiService.maxSteps}. First check if an MCP EXTERNAL TOOL (`mcp__*`) or NATIVE TOOL handles this request directly before touching Chrome/Google Search or UI. Otherwise inspect the screen dump and coordinates. What is the next action?'
+            : 'Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. What is the next action?';
+
         final prompt =
             '''TASK: $userGoal
 $personaModifier$memoryBlock$recipeDirective$historyBlock
 CURRENT SCREEN TEXT DUMP:
 $screenContent$prevResultStr$failureHint
-Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. What is the next action?''';
+$stepQuestion''';
 
         final scrubbedPrompt = _redactSensitiveText(prompt, sensitiveValues);
         inFlightStepDebug = _aiService.enableVerbosePromptTrace
@@ -2334,7 +2413,10 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
   /// Returns predefined navigation steps for purely UI-driven tasks.
   /// Avoids intercepting tasks better served by native tools (camera, files,
   /// battery/status, notifications, SMS, call logs, Wi-Fi/Bluetooth toggles).
-  List<ActionStep>? _getNavigationShortcut(String goal) {
+  List<ActionStep>? _getNavigationShortcut(
+    String goal, {
+    bool allowGenericBrowserShortcut = true,
+  }) {
     final lower = goal.toLowerCase();
 
     if (lower.contains('dark mode') || lower.contains('dark theme')) {
@@ -2354,7 +2436,9 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
       ],
       'YouTube': ['youtube'],
       'WhatsApp': ['whatsapp'],
-      'Chrome': ['chrome', 'browse', 'search google'],
+      'Chrome': allowGenericBrowserShortcut
+          ? ['chrome', 'browse', 'search google']
+          : ['open chrome', 'launch chrome'],
       'Gmail': ['gmail'],
       'Maps': ['google maps', 'navigate to', 'directions to'],
       'Calculator': ['calculator', 'calculate'],
@@ -2576,6 +2660,14 @@ $prompt''';
 
     await SnapshotSettingsService().init();
     await McpServerService().init();
+    final hasEligibleMcp = _toolRegistry.hasEligibleMcpCapabilities(
+      persona: effectivePersona,
+      origin: _effectiveOriginContext,
+    );
+    final personaModifier = _buildPersonaPromptModifier(
+      effectivePersona,
+      hasEligibleMcp: hasEligibleMcp,
+    );
     final visual = _RunVisualTracker(
       runId: 'routine_${DateTime.now().microsecondsSinceEpoch}',
       captureMode: SnapshotSettingsService().captureMode,
@@ -2666,9 +2758,14 @@ $prompt''';
       (p) => p.id == routine.personaId,
       orElse: () => PersonaService().getActivePersona(),
     );
-    final personaModifier = persona.systemPromptModifier.trim().isNotEmpty
-        ? '\nPERSONA INSTRUCTIONS (${persona.name}):\n${persona.systemPromptModifier.trim()}\n'
-        : '';
+    final hasEligibleMcp = _toolRegistry.hasEligibleMcpCapabilities(
+      persona: persona,
+      origin: _effectiveOriginContext,
+    );
+    final personaModifier = _buildPersonaPromptModifier(
+      persona,
+      hasEligibleMcp: hasEligibleMcp,
+    );
 
     _report('Starting autonomous routine: "${routine.name}"...');
     executionTrace.add({
@@ -3074,7 +3171,7 @@ SUCCESS CRITERIA: $effectiveCriteria
 $triggerContextBlock$personaModifier$memoryBlock$recipeDirective$ledgerContext$historyBlock
 CURRENT SCREEN TEXT DUMP:
 $screenContent$prevResultStr$failureHint
-Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the single next action to make progress toward the success criteria?
+${hasEligibleMcp ? 'Step ${step + 1}/$maxSteps. First check if an MCP EXTERNAL TOOL (`mcp__*`) or NATIVE TOOL handles progress toward the success criteria directly before using Chrome or UI taps; otherwise inspect the screen dump and coordinates. What is the single next action?' : 'Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the single next action to make progress toward the success criteria?'}
 ''';
 
       final scrubbedPrompt = _redactSensitiveText(prompt, sensitiveValues);

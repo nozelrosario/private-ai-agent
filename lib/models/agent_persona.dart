@@ -103,6 +103,7 @@ class AgentPersona {
   final McpPersonaScopeMode mcpScopeMode;
   final List<String>? allowedMcpServerIds;
   final List<String>? allowedMcpTools;
+  final String? mcpUsageGuidance;
 
   AgentPersona({
     required this.id,
@@ -120,6 +121,7 @@ class AgentPersona {
     this.mcpScopeMode = McpPersonaScopeMode.inheritGlobal,
     this.allowedMcpServerIds,
     this.allowedMcpTools,
+    this.mcpUsageGuidance,
   });
 
   bool get isDraft =>
@@ -140,6 +142,8 @@ class AgentPersona {
         if (allowedMcpServerIds != null)
           'allowed_mcp_server_ids': allowedMcpServerIds,
         if (allowedMcpTools != null) 'allowed_mcp_tools': allowedMcpTools,
+        if (mcpUsageGuidance != null && mcpUsageGuidance!.trim().isNotEmpty)
+          'mcp_usage_guidance': mcpUsageGuidance,
         if (draftOfPersonaId != null && draftOfPersonaId!.trim().isNotEmpty)
           'draft_of_persona_id': draftOfPersonaId,
         if (enhancementRationale != null &&
@@ -201,6 +205,8 @@ class AgentPersona {
       mcpScopeMode: resolvedScopeMode,
       allowedMcpServerIds: parsedServers,
       allowedMcpTools: parsedTools,
+      mcpUsageGuidance:
+          JsonHelpers.asTextBlock(json['mcp_usage_guidance']),
     );
   }
 
@@ -226,6 +232,8 @@ class AgentPersona {
     bool clearAllowedMcpServerIds = false,
     List<String>? allowedMcpTools,
     bool clearAllowedMcpTools = false,
+    String? mcpUsageGuidance,
+    bool clearMcpUsageGuidance = false,
   }) {
     return AgentPersona(
       id: id ?? this.id,
@@ -255,6 +263,9 @@ class AgentPersona {
       allowedMcpTools: clearAllowedMcpTools
           ? null
           : (allowedMcpTools ?? this.allowedMcpTools),
+      mcpUsageGuidance: clearMcpUsageGuidance
+          ? null
+          : (mcpUsageGuidance ?? this.mcpUsageGuidance),
     );
   }
 }

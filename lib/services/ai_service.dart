@@ -1,13 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:developer' as developer;
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/agent_action.dart';
+import '../models/agent_persona.dart';
+import '../models/agent_tool.dart';
 import 'agent_tool_registry.dart';
 import 'mcp_auth_provider.dart';
 import 'mcp_client_service.dart';
-import 'mcp_server_service.dart';
 
 class AiResponse {
   final String content;
@@ -738,6 +740,7 @@ CRITICAL RULES:
 2. execute_task handles everything: native hardware/camera/file tools, delivering media back to the originating chat channel, opening apps, finding elements, clicking, typing, scrolling, and reading screen information.
 3. If the request matches any ACTIVE PERSONA CUSTOM SKILLS listed below, ALWAYS use execute_task with a clear goal so the skill recipe executes.
 4. When the user asks to "share with me" or "send me" media/files without naming WhatsApp or another external app, respond via the originating channel context rather than opening external share sheets.
+5. If ANY ACTIVE PERSONA MCP EXTERNAL TOOL (`mcp__*`) listed below covers the request (e.g., live market/stock quotes, external APIs, database/repo/doc lookups), prefer calling that `mcp__*` tool directly or via `execute_task` specifying the MCP tool instead of guessing from stale knowledge or telling `execute_task` to search Chrome/Google.
 
 Examples of when to use execute_task:
 - "Create a new alarm for 7 AM" → execute_task with goal "Create a new alarm for 7 AM"
@@ -750,7 +753,7 @@ Examples of when to use open_app:
 - "Open YouTube" → open_app (just opening, no further action)
 - "Open Settings" → open_app (just opening)
 
-For normal conversation (questions, chat, info requests), just respond with plain text naturally.
+For normal conversation (questions, chat, or Q&A with no matching native or MCP tool), respond with plain text naturally.
 ''';
 
   static const String _chatSystemPrompt = '''
@@ -874,27 +877,24 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
   String _composeSystemPrompt(
     String basePrompt,
     String? appendix, {
+    AgentPersona? persona,
+    TaskOriginContext? origin,
     String? memoryContext,
     String? ecosystemContext,
   }) {
     final buf = StringBuffer(basePrompt);
     if (basePrompt == _systemPrompt) {
+      final registry = AgentToolRegistry();
       buf.write(
         '\n\nEXTENDED SINGLE-STEP TOOLS (also available inside execute_task):\n'
-        '${AgentToolRegistry().buildSingleStepToolsPrompt()}',
+        '${registry.buildSingleStepToolsPrompt()}',
       );
-      final mcp = McpServerService();
-      if (mcp.mcpEnabled) {
-        final activeNames = mcp.servers
-            .where((s) => s.isEnabled)
-            .map((s) => '${s.name} (${s.slug})')
-            .toList();
-        if (activeNames.isNotEmpty) {
-          buf.write(
-            '\n\nEXTERNAL MCP SERVERS (available inside `execute_task`): '
-            '${activeNames.join(', ')}. Delegate external MCP actions via `execute_task`.',
-          );
-        }
+      final mcpSection = registry.buildAgentModeMcpSection(
+        persona: persona,
+        origin: origin,
+      );
+      if (mcpSection.isNotEmpty) {
+        buf.write('\n\n$mcpSection');
       }
     }
     if (appendix != null && appendix.trim().isNotEmpty) {
@@ -907,6 +907,24 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
       buf.write('\n\n${memoryContext.trim()}');
     }
     return buf.toString();
+  }
+
+  @visibleForTesting
+  String composeAgentSystemPromptForTest({
+    AgentPersona? persona,
+    TaskOriginContext? origin,
+    String? appendix,
+    String? memoryContext,
+    String? ecosystemContext,
+  }) {
+    return _composeSystemPrompt(
+      _systemPrompt,
+      appendix,
+      persona: persona,
+      origin: origin,
+      memoryContext: memoryContext,
+      ecosystemContext: ecosystemContext,
+    );
   }
 
   String _resolveCompletionsUrl() {
@@ -934,6 +952,8 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
   Future<String> sendMessage(
     String message, {
     bool isAgentMode = true,
+    AgentPersona? persona,
+    TaskOriginContext? origin,
     String? systemPromptAppendix,
     double? temperatureOverride,
     String? memoryContext,
@@ -956,6 +976,8 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
       final systemPrompt = _composeSystemPrompt(
         basePrompt,
         systemPromptAppendix,
+        persona: persona,
+        origin: origin,
         memoryContext: memoryContext,
         ecosystemContext: ecosystemContext,
       );
@@ -1068,6 +1090,8 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
   Stream<String> sendMessageStream(
     String message, {
     bool isAgentMode = true,
+    AgentPersona? persona,
+    TaskOriginContext? origin,
     String? systemPromptAppendix,
     double? temperatureOverride,
     String? memoryContext,
@@ -1088,6 +1112,8 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
       final systemPrompt = _composeSystemPrompt(
         basePrompt,
         systemPromptAppendix,
+        persona: persona,
+        origin: origin,
         memoryContext: memoryContext,
         ecosystemContext: ecosystemContext,
       );

@@ -301,13 +301,70 @@ CHANNEL DELIVERY RULES:
 - NEVER open Android's system Share Sheet or pick WhatsApp contacts when the user simply asked you to share with them.''';
   }
 
+  bool hasEligibleMcpCapabilities({
+    AgentPersona? persona,
+    required TaskOriginContext origin,
+  }) {
+    if (!_mcpServers.mcpEnabled) return false;
+    return _mcpServers.eligibleTools(persona: persona, origin: origin).isNotEmpty ||
+        _mcpServers.hasEligibleResources(persona: persona, origin: origin) ||
+        _mcpServers.hasEligiblePrompts(persona: persona, origin: origin);
+  }
+
+  /// Builds the persona-scoped MCP capability summary injected into top-level
+  /// Agent Mode ([AiService._composeSystemPrompt]) across Chat, Telegram, and Overlay.
+  String buildAgentModeMcpSection({
+    AgentPersona? persona,
+    TaskOriginContext? origin,
+  }) {
+    final effectiveOrigin = origin ?? TaskOriginContext.homeChat();
+    final mcpSection = _buildMcpToolsPromptSection(
+      origin: effectiveOrigin,
+      persona: persona,
+    );
+    if (mcpSection.isEmpty) return '';
+
+    final buf = StringBuffer();
+    if (persona != null) {
+      buf.writeln(
+        'ACTIVE PERSONA MCP EXTERNAL TOOLS ("${persona.name}") — PREFER OVER WEB SEARCH OR GUESSING:',
+      );
+    } else {
+      buf.writeln('EXTERNAL MCP TOOLS — PREFER OVER WEB SEARCH OR GUESSING:');
+    }
+    buf.writeln(mcpSection);
+    if (persona?.mcpUsageGuidance != null &&
+        persona!.mcpUsageGuidance!.trim().isNotEmpty) {
+      buf.writeln(
+        'Persona MCP Usage Guidance: ${persona.mcpUsageGuidance!.trim()}',
+      );
+    }
+    buf.writeln(
+      'Rule: When a request seeks live external info or actions covered by these MCP tools '
+      '(e.g., quotes/prices, lookups, APIs, resources), EITHER invoke the matching `mcp__*` tool directly '
+      'in one JSON step (`{"action": "mcp__...", "params": {...}, "response": "..."}`) OR call '
+      '`execute_task` mentioning the MCP tool. NEVER answer live external lookups from stale knowledge '
+      'or instruct `execute_task` to search Chrome/Google when an MCP tool applies.',
+    );
+    return buf.toString().trim();
+  }
+
   String buildTaskLoopToolsPrompt({
     TaskOriginContext? origin,
     AgentPersona? persona,
   }) {
+    final effectiveOrigin = origin ?? TaskOriginContext.homeChat();
     final buf = StringBuffer();
     if (origin != null) {
       buf.writeln(buildOriginDirective(origin));
+      buf.writeln();
+    }
+    final mcpSection = _buildMcpToolsPromptSection(
+      origin: effectiveOrigin,
+      persona: persona,
+    );
+    if (mcpSection.isNotEmpty) {
+      buf.writeln(mcpSection);
       buf.writeln();
     }
     buf.writeln('NATIVE DEVICE, FILE SYSTEM & HARDWARE TOOLS (callable directly as "action"):');
@@ -320,17 +377,10 @@ CHANNEL DELIVERY RULES:
       }
       buf.writeln(def.toPromptLine());
     }
-    final mcpSection = _buildMcpToolsPromptSection(
-      origin: origin ?? TaskOriginContext.homeChat(),
-      persona: persona,
-    );
-    if (mcpSection.isNotEmpty) {
-      buf.writeln();
-      buf.writeln(mcpSection);
-    }
     buf.writeln(
       '\nTool Usage Guidance:\n'
-      '- Prefer direct native tools (`take_photo`, `list_files`, `read_file`, `write_file`, `query_media`, `deliver_media`, `get_device_status`, `read_notifications`, `read_sms`, `get_location`, `toggle_flashlight`, etc.) instead of fragile UI tapping whenever a native tool covers the request.\n'
+      '- TOOL-FIRST PRIORITY: Before opening any app or web browser (Chrome/Google), ALWAYS check whether an MCP EXTERNAL TOOL (`mcp__*`, `mcp_read_resource`, `mcp_get_prompt`) or NATIVE TOOL above covers the request directly.\n'
+      '- ${mcpSection.isNotEmpty ? "MCP tools are available for this task: prefer calling a matching `mcp__*` tool directly as `\"action\"` instead of opening Chrome/Google Search. Note: `[askHuman]` tools automatically ask the user to confirm and remain valid to call; once a tool returns results, inspect `PREVIOUS ACTION RESULT` and respond with `\"action\": \"done\", \"is_complete\": true, \"final_response\": \"...\"` (or set `is_complete: true` on a single terminal tool call)." : "Prefer direct native tools (`take_photo`, `list_files`, `read_file`, `write_file`, `query_media`, `deliver_media`, `get_device_status`, `read_notifications`, `read_sms`, `get_location`, `toggle_flashlight`, etc.) instead of fragile UI tapping whenever a native tool covers the request."}\n'
       '- Immediately after `take_photo`, `record_audio`, or `take_screenshot`, call `deliver_media` with `{"path": "latest_capture"}` to send it back to the user on ${origin?.channelLabel ?? "the current channel"}.\n'
       '- If `take_photo` fails with PERMISSION_DENIED or hardware restriction, you may fall back to `open_app` ("Camera"), snap the shutter, then call `query_media` (`media_type="photo"`, `latest=true`) + `deliver_media`.',
     );

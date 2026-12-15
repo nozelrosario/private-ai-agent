@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -8,12 +9,18 @@ import 'package:private_agent/models/agent_persona.dart';
 import 'package:private_agent/models/agent_tool.dart';
 import 'package:private_agent/models/custom_skill.dart';
 import 'package:private_agent/models/mcp_server.dart';
+import 'package:private_agent/models/saved_skill.dart';
 import 'package:private_agent/services/agent_tool_registry.dart';
 import 'package:private_agent/services/ai_service.dart';
+import 'package:private_agent/services/app_launcher_service.dart';
 import 'package:private_agent/services/mcp_auth_provider.dart';
 import 'package:private_agent/services/mcp_client_service.dart';
 import 'package:private_agent/services/mcp_server_service.dart';
 import 'package:private_agent/services/persona_memory_service.dart';
+import 'package:private_agent/services/persona_router_service.dart';
+import 'package:private_agent/services/screen_automation_service.dart';
+import 'package:private_agent/services/shizuku_service.dart';
+import 'package:private_agent/services/task_executor.dart';
 import 'package:private_agent/services/task_history_logger.dart';
 import 'package:private_agent/services/task_prompt_builder.dart';
 
@@ -23,6 +30,66 @@ class _NoOpAiService extends AiService {
   @override
   bool get isConfigured => false;
 }
+
+class _ScriptedTaskAiService extends AiService {
+  final List<String> replies;
+  final List<String> systemPrompts = [];
+  final List<String> userPrompts = [];
+  int _idx = 0;
+
+  _ScriptedTaskAiService(this.replies);
+
+  @override
+  bool get isConfigured => true;
+
+  @override
+  Future<AiResponse> sendTaskMessage(
+    String systemPrompt,
+    String prompt, {
+    double? temperatureOverride,
+    int? minMaxTokens,
+  }) async {
+    systemPrompts.add(systemPrompt);
+    userPrompts.add(prompt);
+    final raw = _idx < replies.length
+        ? replies[_idx++]
+        : jsonEncode({
+            'action': 'done',
+            'is_complete': true,
+            'final_response': 'Completed.',
+            'params': {},
+          });
+    return AiResponse(raw, 100);
+  }
+}
+
+class _StubScreenService extends ScreenAutomationService {
+  @override
+  Future<bool> isServiceRunning() async => false;
+
+  @override
+  Future<bool> isScreenInteractive() async => true;
+
+  @override
+  Future<bool> isKeyguardLocked() async => false;
+
+  @override
+  Future<String?> getCurrentPackage() async => 'com.orailnoor.privateagent';
+
+  @override
+  Future<List<Map<String, dynamic>>> dumpScreen() async => const [];
+
+  @override
+  Future<String> getCompressedScreenDescription({String task = ''}) async =>
+      'Current app: com.orailnoor.privateagent';
+
+  @override
+  Future<void> showToast(String message) async {}
+}
+
+class _StubAppLauncher extends AppLauncherService {}
+
+class _StubShizuku extends ShizukuService {}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -439,5 +506,236 @@ void main() {
     final raw = await memFile.readAsString();
     expect(raw, isNot(contains(secretVal)));
     expect(raw, contains('[REDACTED]'));
+  });
+
+  test('smart persona MCP prompting, heuristic routing, browser bypass, and end-to-end execution', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+
+    const pathProviderChannel = MethodChannel('plugins.flutter.io/path_provider');
+    const accessibilityChannel = MethodChannel('com.privateagent/accessibility');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(pathProviderChannel, (_) async => tempDir.path);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(accessibilityChannel, (_) async => false);
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathProviderChannel, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(accessibilityChannel, null);
+    });
+
+    server.listen((req) async {
+      if (req.method == 'DELETE') {
+        req.response.statusCode = 200;
+        await req.response.close();
+        return;
+      }
+      final rpc = jsonDecode(await utf8.decoder.bind(req).join())
+          as Map<String, dynamic>;
+      final method = rpc['method'] as String;
+      final id = rpc['id'];
+      if (method == 'notifications/initialized') {
+        req.response.statusCode = 202;
+        await req.response.close();
+        return;
+      }
+      req.response.headers.contentType = ContentType.json;
+      if (method == 'initialize') {
+        req.response.write(jsonEncode({
+          'jsonrpc': '2.0',
+          'id': id,
+          'result': {'protocolVersion': '2025-11-25', 'capabilities': {}},
+        }));
+      } else if (method == 'tools/call') {
+        final params = rpc['params'] as Map<String, dynamic>;
+        final args = params['arguments'] as Map<String, dynamic>? ?? {};
+        req.response.write(jsonEncode({
+          'jsonrpc': '2.0',
+          'id': id,
+          'result': {
+            'content': [
+              {
+                'type': 'text',
+                'text': jsonEncode({
+                  'symbol': args['symbol'] ?? 'AAPL',
+                  'price': 195.42,
+                }),
+              }
+            ],
+          },
+        }));
+      }
+      await req.response.close();
+    });
+
+    final yfServer = McpServerConfig(
+      id: 'srv_yf',
+      name: 'Yahoo Finance',
+      slug: 'yahoo_finance',
+      url: 'http://127.0.0.1:${server.port}/mcp',
+      transport: McpTransportMode.streamableHttp,
+      exposeGlobally: false,
+      cachedTools: const [
+        McpToolDescriptor(
+          name: 'get_stock_quote',
+          description: 'Fetch real-time ticker quote and stock price metrics',
+          inputSchema: {
+            'type': 'object',
+            'properties': {
+              'symbol': {'type': 'string'}
+            },
+            'required': ['symbol'],
+          },
+          annotations: McpToolAnnotations(readOnlyHint: true),
+        ),
+      ],
+    );
+
+    mcpService.configureForTest(
+      mcpEnabled: true,
+      initialServers: [yfServer],
+    );
+
+    final generalPersona = AgentPersona(
+      id: 'general_assistant',
+      name: 'General Assistant',
+      description: 'Default omni assistant',
+      isDefault: true,
+      mcpScopeMode: McpPersonaScopeMode.custom,
+      allowedMcpServerIds: const ['srv_yf'],
+      mcpUsageGuidance:
+          'Always use Yahoo Finance MCP for stock quotes instead of Google Search.',
+    );
+
+    final optOutPersona = AgentPersona(
+      id: 'local_only',
+      name: 'Local Only',
+      description: 'Offline helper',
+      mcpScopeMode: McpPersonaScopeMode.none,
+    );
+
+    // 1. Top-level Agent prompt includes persona-scoped MCP tools & guidance, omits for optOut.
+    final agentPrompt = _NoOpAiService().composeAgentSystemPromptForTest(
+      persona: generalPersona,
+      origin: TaskOriginContext.homeChat(),
+    );
+    expect(agentPrompt, contains('mcp__yahoo_finance__get_stock_quote'));
+    expect(agentPrompt, contains('Always use Yahoo Finance MCP for stock quotes'));
+    final optOutAgentPrompt = _NoOpAiService().composeAgentSystemPromptForTest(
+      persona: optOutPersona,
+      origin: TaskOriginContext.homeChat(),
+    );
+    expect(optOutAgentPrompt, isNot(contains('mcp__yahoo_finance__get_stock_quote')));
+
+    // 2. PersonaRouterService heuristic routes stock quote request to persona owning Yahoo Finance MCP
+    //    via tool description keywords even when another persona is fallback.
+    final financeSpecialist = generalPersona.copyWith(
+      id: 'custom_finance',
+      name: 'Research Helper',
+      description: 'Helper agent',
+      isDefault: false,
+    );
+    final plainDefault = AgentPersona(
+      id: 'plain_default',
+      name: 'Default',
+      description: 'General chat',
+      isDefault: true,
+      mcpScopeMode: McpPersonaScopeMode.none,
+    );
+    final routed = PersonaRouterService(_NoOpAiService()).resolveOfflineHeuristic(
+      'fetch stock quote for ticker AAPL',
+      personasOverride: [plainDefault, financeSpecialist],
+      skillsOverride: const [],
+    );
+    expect(routed.persona.id, 'custom_finance');
+
+    // 3. Stale Chrome UI replay and browser shortcut are bypassed when MCP tools are eligible.
+    final staleChromeSkill = SavedSkill(
+      id: 'old_chrome',
+      task: 'fetch stock quote',
+      taskKeywords: ['fetch', 'stock', 'quote'],
+      successCount: 5,
+      failCount: 0,
+      lastUsed: DateTime(2026, 1, 1),
+      steps: [
+        ActionStep(action: 'open_app', params: {'app_name': 'Chrome'}),
+      ],
+    );
+    expect(
+      TaskExecutor.shouldBypassSkillReplayForMcpForTest(
+        staleChromeSkill,
+        hasEligibleMcp: true,
+      ),
+      isTrue,
+    );
+    expect(
+      TaskExecutor.shouldBypassSkillReplayForMcpForTest(
+        staleChromeSkill,
+        hasEligibleMcp: false,
+      ),
+      isFalse,
+    );
+
+    final registry = AgentToolRegistry(
+      mcpServers: mcpService,
+      mcpClient: McpClientService(
+        authProvider: mcpService.createAuthProvider(),
+        httpClientFactory: (_) => HttpOverrides.runWithHttpOverrides(
+          HttpClient.new,
+          _RealHttpOverrides(),
+        ),
+        workspaceDirectoryProvider: () async => tempDir,
+      ),
+    );
+    final ai = _ScriptedTaskAiService([
+      jsonEncode({
+        'action': 'mcp__yahoo_finance__get_stock_quote',
+        'params': {'symbol': 'AAPL'},
+        'reasoning': 'Use Yahoo Finance MCP directly for AAPL quote',
+        'is_complete': false,
+      }),
+      jsonEncode({
+        'action': 'done',
+        'params': {},
+        'reasoning': 'Got quote result from MCP',
+        'is_complete': true,
+        'final_response': 'Apple (AAPL) is trading at \$195.42 via Yahoo Finance.',
+      }),
+    ]);
+
+    final executor = TaskExecutor(
+      aiService: ai,
+      screenService: _StubScreenService(),
+      appLauncher: _StubAppLauncher(),
+      shizukuService: _StubShizuku(),
+      toolRegistry: registry,
+    );
+
+    expect(
+      executor.getNavigationShortcutForTest(
+        'search google for stock quote',
+        allowGenericBrowserShortcut: false,
+      ),
+      isNull,
+    );
+
+    final output = await executor.executeTask(
+      'fetch stock quote for AAPL',
+      overridePersona: generalPersona,
+    );
+
+    expect(output, contains('195.42'));
+    expect(ai.systemPrompts, isNotEmpty);
+    expect(ai.systemPrompts.first, contains('TOOL-FIRST PRIORITY'));
+    expect(ai.systemPrompts.first, contains('PERSONA MCP PRIORITY BRIEFING'));
+    expect(
+      ai.systemPrompts.first,
+      contains('Always use Yahoo Finance MCP for stock quotes'),
+    );
+    expect(
+      ai.userPrompts.first,
+      contains('First check if an MCP EXTERNAL TOOL'),
+    );
   });
 }

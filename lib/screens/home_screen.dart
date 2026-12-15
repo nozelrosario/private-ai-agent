@@ -13,6 +13,7 @@ import '../services/action_handler.dart';
 import '../services/agent_runtime_service.dart';
 import '../services/hitl_settings_service.dart';
 import '../services/in_app_hitl_service.dart';
+import '../services/mcp_server_service.dart';
 import '../services/voice_service.dart';
 import '../widgets/message_bubble.dart';
 import '../services/telegram_service.dart';
@@ -196,6 +197,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final assistantIndex = _messages.length - 1;
 
     try {
+      await McpServerService().init();
       final isAgent = _mode == 'agent';
       final trimmedInput = text.trim();
       final routingDecision = await PersonaRouterService(
@@ -232,6 +234,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           .sendMessageStream(
             effectiveQuery,
             isAgentMode: isAgent,
+            persona: activePersona,
+            origin: TaskOriginContext.homeChat(),
             systemPromptAppendix: activePersona.systemPromptModifier,
             temperatureOverride: activePersona.temperatureOverride,
             memoryContext: memoryContext,
@@ -340,8 +344,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           hitlChannelLabel: 'In-App',
         );
 
-        final isTaskAction = action.action == 'execute_task';
-        final successContent = isTaskAction &&
+        final preferToolDetails = action.action == 'execute_task' ||
+            McpServerService.isMcpToolAction(action.action) ||
+            AgentToolRegistry.isDynamicTool(action.action);
+        final successContent = preferToolDetails &&
                 result.details != null &&
                 result.details!.trim().isNotEmpty
             ? result.details!.trim()

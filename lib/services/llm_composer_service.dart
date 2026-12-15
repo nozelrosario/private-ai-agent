@@ -610,6 +610,8 @@ Return an improved version of this persona in the standard JSON response format 
       mcpScopeMode: scopeMode,
       allowedMcpServerIds: filteredServers,
       allowedMcpTools: rawAllowedTools,
+      mcpUsageGuidance:
+          JsonHelpers.asTextBlock(rawPersona['mcp_usage_guidance']),
     );
 
     final duplicates = _parseDuplicateWarnings(
@@ -874,6 +876,7 @@ STRICT RESPONSE FORMAT (JSON ONLY, NO MARKDOWN):
     "mcp_scope_mode": "inheritGlobal|custom|none",
     "allowed_mcp_server_ids": [],
     "allowed_mcp_tools": [],
+    "mcp_usage_guidance": "Optional rule telling this persona when to call attached MCP tools directly instead of opening a browser",
     "temperature_override": 0.7
   },
   "proposed_new_skills": [

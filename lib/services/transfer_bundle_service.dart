@@ -867,6 +867,10 @@ class TransferBundleService {
         'MCP scope: ${local.mcpScopeMode.label} → ${incoming.mcpScopeMode.label}',
       );
     }
+    if ((local.mcpUsageGuidance ?? '').trim() !=
+        (incoming.mcpUsageGuidance ?? '').trim()) {
+      diffs.add('MCP usage guidance modified');
+    }
     if (incomingMemory != null && !incomingMemory.isEmpty) {
       diffs.add('Includes Persona Memory (${incomingMemory.summaryCountsLabel})');
     }

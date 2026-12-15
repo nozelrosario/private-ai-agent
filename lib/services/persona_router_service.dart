@@ -280,7 +280,10 @@ class PersonaRouterService {
           .whereType<CustomSkill>()
           .map((s) => '${s.name} (${s.triggerKeywords.take(4).join(', ')})')
           .toList();
-      final mcpSummaries = McpServerService().summarizePersonaMcpCapabilities(p);
+      final mcpSummaries = McpServerService().summarizePersonaMcpCapabilities(
+        p,
+        includeDescriptions: true,
+      );
       return {
         'id': p.id,
         'name': p.name,
@@ -288,6 +291,8 @@ class PersonaRouterService {
         'is_default_fallback': p.id == fallbackPersona.id,
         'scoped_skills': scopedSummaries,
         if (mcpSummaries.isNotEmpty) 'mcp_tools': mcpSummaries,
+        if (p.mcpUsageGuidance != null && p.mcpUsageGuidance!.trim().isNotEmpty)
+          'mcp_usage_guidance': p.mcpUsageGuidance!.trim(),
       };
     }).toList();
 
@@ -303,14 +308,14 @@ class PersonaRouterService {
 
     const systemPrompt = '''
 You are an intelligent Persona & App Ecosystem Router for PrivateAgent (an Android AI assistant).
-Given a user's request and the catalog of available Personas (with their scoped Custom Skills) and Autonomous Routines, determine:
-1. Which persona_id is best suited to handle this request. Fall back to the default general persona if the request is general conversation or ambiguous.
+Given a user's request and the catalog of available Personas (with their scoped Custom Skills and attached external MCP tools) and Autonomous Routines, determine:
+1. Which persona_id is best suited to handle this request. If a persona's `mcp_tools` or `mcp_usage_guidance` match the request's domain (e.g., finance/stocks/tickers, GitHub/issues, weather, DB/docs), prefer that persona; otherwise fall back to the default general persona.
 2. What intent_type applies:
    - "routine": User explicitly wants to trigger, run, enable, or disable one of the configured Autonomous Routines.
    - "media_share": User asks to take a photo/selfie, record audio, capture a screenshot, or send/share a photo, video, audio clip, or file from their device.
-   - "skill_or_task": Request needs multi-step automation, filesystem read/write/list, notifications/SMS/call-log inspection, device status/location check, or one of the persona's Custom Skills.
+   - "skill_or_task": Request needs live/external MCP tool lookups, multi-step automation, filesystem read/write/list, notifications/SMS/call-log inspection, device status/location check, or one of the persona's Custom Skills.
    - "direct_action": Simple single-step action (open app, call, SMS, alarm, volume, brightness, flashlight toggle, Wi-Fi/Bluetooth/ringer/DND, clipboard, lock screen).
-   - "chat": Pure conversational question, advice, or Q&A.
+   - "chat": Pure conversational question, advice, or Q&A with NO live external tool or device action needed.
 3. If intent_type is "routine", identify matched_routine_id and routine_action ("run" | "enable" | "disable").
 
 Respond with ONLY a JSON object:
@@ -438,11 +443,11 @@ ${jsonEncode(routineCatalog)}
 
     for (final p in livePersonas) {
       int score = 0;
-      final mcpSummaries = McpServerService().summarizePersonaMcpCapabilities(p);
+      final mcpTexts = McpServerService().personaMcpSearchTexts(p);
       final tokens = <String>{
         ..._tokenize(p.name),
         ..._tokenize(p.description),
-        for (final mcpSummary in mcpSummaries) ..._tokenize(mcpSummary),
+        for (final mcpText in mcpTexts) ..._tokenize(mcpText),
         for (final sid in p.assignedSkillIds)
           if (skillMap.containsKey(sid)) ...[
             ..._tokenize(skillMap[sid]!.name),

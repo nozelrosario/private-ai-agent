@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/agent_persona.dart';
+import '../models/agent_tool.dart';
 import '../models/custom_skill.dart';
 import '../models/mcp_server.dart';
 import '../services/ai_service.dart';
@@ -40,6 +41,7 @@ class _PersonaEditorScreenState extends State<PersonaEditorScreen>
   late TextEditingController _promptController;
   late TextEditingController _jsonController;
   late TextEditingController _skillSearchController;
+  late TextEditingController _mcpGuidanceController;
 
   String _selectedAvatar = 'smart_toy';
   List<String> _assignedSkillIds = [];
@@ -143,6 +145,8 @@ class _PersonaEditorScreenState extends State<PersonaEditorScreen>
 
     _jsonController = TextEditingController();
     _skillSearchController = TextEditingController();
+    _mcpGuidanceController =
+        TextEditingController(text: p?.mcpUsageGuidance ?? '');
 
     _loadSkills();
     _syncVisualToJson();
@@ -197,6 +201,7 @@ class _PersonaEditorScreenState extends State<PersonaEditorScreen>
       _allowedMcpServerIds =
           List.from(generated.allowedMcpServerIds ?? const []);
       _allowedMcpTools = List.from(generated.allowedMcpTools ?? const []);
+      _mcpGuidanceController.text = generated.mcpUsageGuidance ?? '';
       _temperature = generated.temperatureOverride ?? 1.0;
       _syncVisualToJson();
     });
@@ -211,6 +216,7 @@ class _PersonaEditorScreenState extends State<PersonaEditorScreen>
     _promptController.dispose();
     _jsonController.dispose();
     _skillSearchController.dispose();
+    _mcpGuidanceController.dispose();
     super.dispose();
   }
 
@@ -241,6 +247,9 @@ class _PersonaEditorScreenState extends State<PersonaEditorScreen>
       allowedMcpTools: _mcpScopeMode == McpPersonaScopeMode.custom
           ? _allowedMcpTools
           : null,
+      mcpUsageGuidance: _mcpGuidanceController.text.trim().isEmpty
+          ? null
+          : _mcpGuidanceController.text.trim(),
       isDefault: _isDefault,
       temperatureOverride: _temperature,
       draftOfPersonaId: widget.personaToEdit?.draftOfPersonaId,
@@ -283,6 +292,7 @@ class _PersonaEditorScreenState extends State<PersonaEditorScreen>
         _mcpScopeMode = parsed.mcpScopeMode;
         _allowedMcpServerIds = List.from(parsed.allowedMcpServerIds ?? const []);
         _allowedMcpTools = List.from(parsed.allowedMcpTools ?? const []);
+        _mcpGuidanceController.text = parsed.mcpUsageGuidance ?? '';
         _isDefault = parsed.isDefault;
         _temperature = parsed.temperatureOverride ?? 1.0;
         _memoryEnabled = parsed.memoryConfig.enabled;
@@ -1063,12 +1073,40 @@ class _PersonaEditorScreenState extends State<PersonaEditorScreen>
       ),
     );
 
+    final draftPersonaForMcp = _buildPersonaFromForm();
+    final activeMcpTools = _mcpServerService.mcpEnabled
+        ? _mcpServerService.eligibleTools(
+            persona: draftPersonaForMcp,
+            origin: TaskOriginContext.homeChat(),
+          )
+        : const <ResolvedMcpToolTarget>[];
+
     final mcpSummary = switch (_mcpScopeMode) {
-      McpPersonaScopeMode.inheritGlobal => 'Inherit Global Servers',
+      McpPersonaScopeMode.inheritGlobal =>
+        'Inherit Global · ${activeMcpTools.length} active tools',
       McpPersonaScopeMode.none => 'Disabled (Opt-Out)',
       McpPersonaScopeMode.custom =>
-        '${_allowedMcpServerIds.length} servers · ${_allowedMcpTools.isEmpty ? 'all tools' : '${_allowedMcpTools.length} tools'}',
+        '${_allowedMcpServerIds.length} servers · ${activeMcpTools.length} active tools',
     };
+
+    String buildAutoMcpGuidance() {
+      if (activeMcpTools.isNotEmpty) {
+        final byServer = <String, List<String>>{};
+        for (final entry in activeMcpTools) {
+          byServer
+              .putIfAbsent('${entry.server.name} (${entry.server.slug})', () => [])
+              .add(entry.exposedName);
+        }
+        final parts = byServer.entries.map((e) {
+          final preview = e.value.take(4).join(', ');
+          final extra =
+              e.value.length > 4 ? ', +${e.value.length - 4} more' : '';
+          return '${e.key} [$preview$extra]';
+        }).join('; ');
+        return 'Whenever a user asks for external data, live lookups, or actions covered by $parts, call the matching `mcp__*` tool directly instead of opening Chrome or searching Google.';
+      }
+      return 'Prefer attached MCP tools over opening Chrome or searching the web whenever a matching MCP tool exists.';
+    }
 
     final mcpScopeCard = CompactSectionCard(
       title: 'Scoped MCP Servers & Tools',
@@ -1080,6 +1118,47 @@ class _PersonaEditorScreenState extends State<PersonaEditorScreen>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (!_mcpServerService.mcpEnabled) ...[
+            CompactCard(
+              backgroundColor: palette.warningBg,
+              borderColor: palette.warningFg.withValues(alpha: 0.45),
+              padding: const EdgeInsets.all(9),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.warning_amber_rounded,
+                      size: 16, color: palette.warningFg),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Global MCP Client is OFF in Settings -> MCP Servers. Enable it for this persona to invoke MCP tools.',
+                      style: TextStyle(fontSize: 11.5, color: palette.warningFg),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+          ] else if (_mcpScopeMode != McpPersonaScopeMode.none) ...[
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                MicroMetaPill(
+                  label: activeMcpTools.isNotEmpty
+                      ? '${activeMcpTools.length} MCP tools active now'
+                      : '0 active MCP tools for this persona',
+                  fg: activeMcpTools.isNotEmpty
+                      ? palette.successFg
+                      : palette.warningFg,
+                  bg: activeMcpTools.isNotEmpty
+                      ? palette.successBg
+                      : palette.warningBg,
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+          ],
           DropdownButtonFormField<McpPersonaScopeMode>(
             value: _mcpScopeMode,
             isExpanded: true,
@@ -1101,7 +1180,9 @@ class _PersonaEditorScreenState extends State<PersonaEditorScreen>
           const SizedBox(height: 8),
           if (_mcpScopeMode == McpPersonaScopeMode.inheritGlobal)
             Text(
-              'Uses globally exposed MCP servers (${_allMcpServers.where((s) => s.exposeGlobally).length} configured).',
+              _allMcpServers.where((s) => s.exposeGlobally).isEmpty
+                  ? 'No servers have "Expose to Inherit-Global Personas" enabled. Enable it on a server or switch above to "Custom Server / Tool Scope".'
+                  : 'Uses globally exposed MCP servers (${_allMcpServers.where((s) => s.exposeGlobally).length} configured).',
               style: TextStyle(fontSize: 11.5, color: palette.textSecondary),
             )
           else if (_mcpScopeMode == McpPersonaScopeMode.none)
@@ -1215,6 +1296,46 @@ class _PersonaEditorScreenState extends State<PersonaEditorScreen>
                   }).toList(),
                 );
               },
+            ),
+          ],
+          if (_mcpScopeMode != McpPersonaScopeMode.none) ...[
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'When / How to Use MCP Tools (Optional):',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                ),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  onPressed: () {
+                    setState(() {
+                      _mcpGuidanceController.text = buildAutoMcpGuidance();
+                    });
+                  },
+                  icon: const Icon(Icons.auto_fix_high_rounded, size: 14),
+                  label: const Text('Auto-Fill', style: TextStyle(fontSize: 11.5)),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            TextField(
+              controller: _mcpGuidanceController,
+              maxLines: 3,
+              style: TextStyle(fontSize: 12.5, color: palette.textPrimary),
+              decoration: palette.inputDecoration(
+                hintText:
+                    'Optional trigger rules, e.g. "Use Yahoo Finance MCP tools for ticker quotes and company financials instead of Google Search."',
+              ),
             ),
           ],
         ],

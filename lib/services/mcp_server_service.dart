@@ -978,19 +978,62 @@ class McpServerService {
 
   /// Concise summary injected into [PersonaRouterService] and [LlmComposerService]
   /// so Auto-Persona routing and skill composition see persona MCP capabilities.
-  List<String> summarizePersonaMcpCapabilities(AgentPersona persona) {
+  List<String> summarizePersonaMcpCapabilities(
+    AgentPersona persona, {
+    bool includeDescriptions = false,
+  }) {
     if (!_mcpEnabled) return const [];
     final origin = TaskOriginContext.homeChat();
     final tools = eligibleTools(persona: persona, origin: origin);
     if (tools.isEmpty) return const [];
-    final byServer = <String, List<String>>{};
+    final byServer = <String, ({String name, List<String> entries})>{};
     for (final entry in tools) {
-      byServer.putIfAbsent(entry.server.slug, () => []).add(entry.exposedName);
+      final bucket = byServer.putIfAbsent(
+        entry.server.slug,
+        () => (name: entry.server.name, entries: []),
+      );
+      if (includeDescriptions && entry.tool.description.trim().isNotEmpty) {
+        final d = entry.tool.description.trim();
+        final short = d.length > 60 ? '${d.substring(0, 57)}...' : d;
+        bucket.entries.add('${entry.exposedName} ($short)');
+      } else {
+        bucket.entries.add(entry.exposedName);
+      }
     }
     return byServer.entries.map((e) {
-      final preview = e.value.take(5).join(', ');
-      final extra = e.value.length > 5 ? ' (+${e.value.length - 5} more)' : '';
-      return '${e.key}: $preview$extra';
+      final limit = includeDescriptions ? 8 : 5;
+      final preview = e.value.entries.take(limit).join(', ');
+      final extra = e.value.entries.length > limit
+          ? ' (+${e.value.entries.length - limit} more)'
+          : '';
+      return '${e.value.name} [${e.key}]: $preview$extra';
     }).toList();
+  }
+
+  /// Semantic domain keywords drawn from a persona's eligible MCP servers,
+  /// tool names/descriptions, resources, and custom guidance for heuristic routing.
+  List<String> personaMcpSearchTexts(AgentPersona persona) {
+    if (!_mcpEnabled) return const [];
+    final origin = TaskOriginContext.homeChat();
+    final tools = eligibleTools(persona: persona, origin: origin);
+    if (tools.isEmpty &&
+        !hasEligibleResources(persona: persona, origin: origin) &&
+        !hasEligiblePrompts(persona: persona, origin: origin)) {
+      return const [];
+    }
+    final texts = <String>[
+      if (persona.mcpUsageGuidance != null &&
+          persona.mcpUsageGuidance!.trim().isNotEmpty)
+        persona.mcpUsageGuidance!.trim(),
+    ];
+    for (final entry in tools) {
+      texts.add(entry.server.name);
+      texts.add(entry.server.slug);
+      texts.add(entry.tool.name);
+      if (entry.tool.description.trim().isNotEmpty) {
+        texts.add(entry.tool.description.trim());
+      }
+    }
+    return texts;
   }
 }

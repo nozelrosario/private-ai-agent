@@ -167,6 +167,7 @@ void main() {
           systemPromptModifier: 'Local prompt',
           mcpScopeMode: McpPersonaScopeMode.custom,
           allowedMcpServerIds: const ['srv_gh'],
+          mcpUsageGuidance: 'Prefer GitHub MCP tools for issues.',
         ).toJson(),
       ],
       'routines': const [],
@@ -191,6 +192,10 @@ void main() {
     expect(devReview.hasConflict, isTrue);
     expect(
       devReview.diffLines.any((l) => l.toLowerCase().contains('mcp scope')),
+      isTrue,
+    );
+    expect(
+      devReview.diffLines.any((l) => l.contains('MCP usage guidance modified')),
       isTrue,
     );
 
