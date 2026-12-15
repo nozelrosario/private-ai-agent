@@ -352,7 +352,7 @@ void main() {
   });
 
   testWidgets(
-      'HomeDrawerNavMenu places MCP Servers beside Hub, New pill opens sheet, and Hub menu omits MCP Servers',
+      'HomeDrawerNavMenu places MCP Servers beside Hub and AppBar New pill opens McpServerSheet',
       (tester) async {
     mcpService.configureForTest(mcpEnabled: false, skipDiskIo: true);
 
@@ -406,7 +406,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(McpServerSheet), findsOneWidget);
     expect(find.text('Add MCP Server'), findsNWidgets(2));
+  });
 
+  testWidgets('SkillsPersonasScreen Hub Actions 3-dot menu omits MCP Servers',
+      (tester) async {
     PersonaMemoryService().configureForTest(
       initialMemories: {
         'general_assistant': PersonaMemoryState(personaId: 'general_assistant'),
@@ -435,7 +438,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byTooltip('Hub Actions'));
+    await tester.tap(find.byIcon(Icons.more_vert_rounded));
     await tester.pumpAndSettle();
     expect(find.text('MCP Servers...'), findsNothing);
     expect(find.text('Export Bundle...'), findsOneWidget);
