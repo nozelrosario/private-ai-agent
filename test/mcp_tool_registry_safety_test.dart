@@ -80,7 +80,7 @@ class _StubScreenService extends ScreenAutomationService {
   Future<List<Map<String, dynamic>>> dumpScreen() async => const [];
 
   @override
-  Future<String> getCompressedScreenDescription({String task = ''}) async =>
+  Future<String> getCompressedScreenDescription(String task) async =>
       'Current app: com.orailnoor.privateagent';
 
   @override

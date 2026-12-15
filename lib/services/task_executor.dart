@@ -2660,14 +2660,6 @@ $prompt''';
 
     await SnapshotSettingsService().init();
     await McpServerService().init();
-    final hasEligibleMcp = _toolRegistry.hasEligibleMcpCapabilities(
-      persona: effectivePersona,
-      origin: _effectiveOriginContext,
-    );
-    final personaModifier = _buildPersonaPromptModifier(
-      effectivePersona,
-      hasEligibleMcp: hasEligibleMcp,
-    );
     final visual = _RunVisualTracker(
       runId: 'routine_${DateTime.now().microsecondsSinceEpoch}',
       captureMode: SnapshotSettingsService().captureMode,
