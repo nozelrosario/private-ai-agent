@@ -168,24 +168,31 @@ class _McpServersScreenState extends State<McpServersScreen> {
     return Scaffold(
       backgroundColor: palette.surfaceInset,
       appBar: AppBar(
-        title: const Text('MCP Servers', style: TextStyle(fontSize: 18)),
-        actions: [
-          TextButton.icon(
-            onPressed: () => _openServerSheet(),
-            icon: const Icon(Icons.add_rounded, size: 19),
-            label: const Text('Add'),
+        toolbarHeight: 50,
+        centerTitle: false,
+        title: Text(
+          'MCP Servers',
+          style: TextStyle(
+            fontWeight: FontWeight.w700,
+            fontSize: 16.5,
+            color: palette.textPrimary,
           ),
+          overflow: TextOverflow.ellipsis,
+        ),
+        actions: [
+          AppBarActionPill(
+            icon: Icons.add_rounded,
+            label: 'New',
+            tooltip: 'Add MCP server',
+            onPressed: () => _openServerSheet(),
+          ),
+          const SizedBox(width: 8),
         ],
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => _openServerSheet(),
-        icon: const Icon(Icons.add_rounded),
-        label: const Text('Add MCP Server'),
       ),
       body: !_loaded
           ? const Center(child: CircularProgressIndicator())
           : ListView(
-              padding: const EdgeInsets.fromLTRB(14, 14, 14, 88),
+              padding: const EdgeInsets.fromLTRB(14, 14, 14, 24),
               children: [
                 CompactSectionCard(
                   title: 'Global MCP Controls',
@@ -309,6 +316,10 @@ class _McpServersScreenState extends State<McpServersScreen> {
                         ),
                         const SizedBox(height: 12),
                         FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: palette.filledPrimaryBg,
+                            foregroundColor: palette.filledPrimaryFg,
+                          ),
                           onPressed: () => _openServerSheet(),
                           icon: const Icon(Icons.add_rounded, size: 18),
                           label: const Text('Add MCP Server'),

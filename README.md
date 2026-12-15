@@ -402,7 +402,7 @@ PrivateAgent exposes a single unified native tool catalog (`AgentToolRegistry`, 
 
 ### 11. MCP Client Integration & Governed External Tools
 
-Configure external Model Context Protocol (MCP) servers under **Settings → MCP Servers** (`McpServersScreen`) or from the **Personas & Skills Hub** menu without bundling extra native binaries:
+Configure external Model Context Protocol (MCP) servers from the **left navigation drawer** (**MCP Servers**, right beside *Personas & Skills Hub*) or under **Settings → MCP Servers** (`McpServersScreen`) without bundling extra native binaries:
 
 - **Pure-Dart Spec-Compliant Transports (`McpClientService`):** Supports **Streamable HTTP** (`Mcp-Session-Id` lifecycle, `MCP-Protocol-Version` headers, `202` notifications, `DELETE` teardown, automatic `404` session re-initialization) and **Legacy HTTP+SSE** (`auto` downgrade on `404`/`405`/`400`/`406`/`415`, same-origin `endpoint` enforcement). Blocks HTTP redirects to prevent credential leakage and surfaces OAuth 2.1 `WWW-Authenticate` diagnostics cleanly.
 - **URL, TLS & Isolated Secret Security (`McpServerService` + `McpAuthProvider`):** Enforces HTTPS by default while permitting verified private LAN / Tailscale CIDR `http://` endpoints with explicit caution badges and optional per-host/port self-signed TLS pinning (`trustSelfSignedCert`). Stores Bearer, Basic, API Key, and Custom Header credentials solely in `mcp_secrets.json` (never exported in `TransferBundle`), paired with global `McpSecretRedactor` log/trace/history/memory scrubbing and `android:allowBackup="false"`.

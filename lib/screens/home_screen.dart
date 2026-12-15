@@ -22,6 +22,7 @@ import '../services/notification_service.dart';
 import 'settings_screen.dart';
 import 'task_history_screen.dart';
 import 'skills_personas_screen.dart';
+import 'mcp_servers_screen.dart';
 import 'about_screen.dart';
 import '../services/persona_service.dart';
 import '../services/persona_memory_service.dart';
@@ -1356,87 +1357,48 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           const Divider(indent: 16, endIndent: 16, height: 20),
 
           // Section TASKS & SETTINGS
-          ListTile(
-            horizontalTitleGap: 8,
-            leading: Icon(
-              Icons.psychology_rounded,
-              color: isDark ? Colors.grey[400] : Colors.grey[600],
-              size: 20,
+          HomeDrawerNavMenu(
+            textStyle: textStyle,
+            iconColor: (isDark ? Colors.grey[400] : Colors.grey[600])!,
+            onOpenHub: () => _pushFromDrawer(
+              SkillsPersonasScreen(aiService: _aiService),
+              refreshOnReturn: true,
             ),
-            title: Text('Personas & Skills Hub', style: textStyle),
-            onTap: () {
-              Navigator.pop(context);
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => SkillsPersonasScreen(aiService: _aiService),
-                ),
-              ).then((_) => setState(() {}));
-            },
-          ),
-          ListTile(
-            horizontalTitleGap: 8,
-            leading: Icon(
-              Icons.history_rounded,
-              color: isDark ? Colors.grey[400] : Colors.grey[600],
-              size: 20,
+            onOpenMcpServers: () => _pushFromDrawer(
+              const McpServersScreen(),
+              refreshOnReturn: true,
             ),
-            title: Text('Task History', style: textStyle),
-            onTap: () {
-              Navigator.pop(context);
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const TaskHistoryScreen()),
-              );
-            },
-          ),
-          ListTile(
-            horizontalTitleGap: 8,
-            leading: Icon(
-              Icons.settings_rounded,
-              color: isDark ? Colors.grey[400] : Colors.grey[600],
-              size: 20,
+            onOpenHistory: () => _pushFromDrawer(const TaskHistoryScreen()),
+            onOpenSettings: () => _pushFromDrawer(
+              SettingsScreen(
+                aiService: _aiService,
+                shizukuService: _actionHandler.shizuku,
+                screenAutomationService: _actionHandler.screenAutomation,
+                telegramService: _telegramService,
+              ),
             ),
-            title: Text('Settings', style: textStyle),
-            onTap: () {
-              Navigator.pop(context);
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => SettingsScreen(
-                    aiService: _aiService,
-                    shizukuService: _actionHandler.shizuku,
-                    screenAutomationService: _actionHandler.screenAutomation,
-                    telegramService: _telegramService,
-                  ),
-                ),
-              );
-            },
-          ),
-          ListTile(
-            horizontalTitleGap: 8,
-            leading: Icon(
-              Icons.info_outline_rounded,
-              color: isDark ? Colors.grey[400] : Colors.grey[600],
-              size: 20,
+            onOpenAbout: () => _pushFromDrawer(
+              AboutScreen(
+                screenAutomationService: _actionHandler.screenAutomation,
+              ),
             ),
-            title: Text('About & Updates', style: textStyle),
-            onTap: () {
-              Navigator.pop(context);
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => AboutScreen(
-                    screenAutomationService: _actionHandler.screenAutomation,
-                  ),
-                ),
-              );
-            },
           ),
           const SizedBox(height: 20),
         ],
       ),
     );
+  }
+
+  void _pushFromDrawer(Widget page, {bool refreshOnReturn = false}) {
+    Navigator.pop(context);
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => page),
+    ).then((_) {
+      if (refreshOnReturn && mounted) {
+        setState(() {});
+      }
+    });
   }
 
   Widget _buildBackgroundGlows(bool isDark) {
@@ -2047,6 +2009,52 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Primary navigation items rendered inside the Home left drawer.
+class HomeDrawerNavMenu extends StatelessWidget {
+  final TextStyle textStyle;
+  final Color iconColor;
+  final VoidCallback onOpenHub;
+  final VoidCallback onOpenMcpServers;
+  final VoidCallback onOpenHistory;
+  final VoidCallback onOpenSettings;
+  final VoidCallback onOpenAbout;
+
+  const HomeDrawerNavMenu({
+    super.key,
+    required this.textStyle,
+    required this.iconColor,
+    required this.onOpenHub,
+    required this.onOpenMcpServers,
+    required this.onOpenHistory,
+    required this.onOpenSettings,
+    required this.onOpenAbout,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final items = <(IconData, String, VoidCallback)>[
+      (Icons.psychology_rounded, 'Personas & Skills Hub', onOpenHub),
+      (Icons.hub_outlined, 'MCP Servers', onOpenMcpServers),
+      (Icons.history_rounded, 'Task History', onOpenHistory),
+      (Icons.settings_rounded, 'Settings', onOpenSettings),
+      (Icons.info_outline_rounded, 'About & Updates', onOpenAbout),
+    ];
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final (icon, label, onTap) in items)
+          ListTile(
+            horizontalTitleGap: 8,
+            leading: Icon(icon, color: iconColor, size: 20),
+            title: Text(label, style: textStyle),
+            onTap: onTap,
+          ),
+      ],
     );
   }
 }

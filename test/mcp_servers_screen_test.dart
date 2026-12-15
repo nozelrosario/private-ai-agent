@@ -8,19 +8,30 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:private_agent/models/agent_persona.dart';
 import 'package:private_agent/models/custom_skill.dart';
 import 'package:private_agent/models/mcp_server.dart';
+import 'package:private_agent/models/persona_memory.dart';
+import 'package:private_agent/screens/home_screen.dart';
 import 'package:private_agent/screens/mcp_server_inspector_screen.dart';
 import 'package:private_agent/screens/mcp_servers_screen.dart';
 import 'package:private_agent/screens/persona_editor_screen.dart';
 import 'package:private_agent/screens/settings_screen.dart';
 import 'package:private_agent/screens/skill_editor_screen.dart';
+import 'package:private_agent/screens/skills_personas_screen.dart';
+import 'package:private_agent/widgets/compact_hub_ui.dart';
 import 'package:private_agent/services/action_handler.dart';
 import 'package:private_agent/services/ai_service.dart';
 import 'package:private_agent/services/custom_skill_service.dart';
 import 'package:private_agent/services/mcp_server_service.dart';
+import 'package:private_agent/services/persona_memory_service.dart';
 import 'package:private_agent/services/persona_service.dart';
+import 'package:private_agent/services/routine_service.dart';
 import 'package:private_agent/services/screen_automation_service.dart';
 import 'package:private_agent/services/shizuku_service.dart';
 import 'package:private_agent/services/telegram_service.dart';
+
+class _ConfiguredStubAiService extends AiService {
+  @override
+  bool get isConfigured => true;
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -154,6 +165,9 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    expect(find.byType(FloatingActionButton), findsNothing);
+    expect(find.byType(AppBarActionPill), findsOneWidget);
+    expect(find.text('New'), findsOneWidget);
     expect(find.text('Home Lab'), findsOneWidget);
     expect(find.text('LAN HTTP'), findsOneWidget);
 
@@ -334,5 +348,95 @@ void main() {
     await tester.tap(autoFillBtn);
     await tester.pumpAndSettle();
     expect(find.textContaining('mcp__linear__list_issues'), findsWidgets);
+  });
+
+  testWidgets(
+      'HomeDrawerNavMenu places MCP Servers beside Hub, New pill opens sheet, and Hub menu omits MCP Servers',
+      (tester) async {
+    mcpService.configureForTest(mcpEnabled: false, skipDiskIo: true);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: Drawer(
+              child: ListView(
+                children: [
+                  HomeDrawerNavMenu(
+                    textStyle: const TextStyle(fontSize: 13.5),
+                    iconColor: Colors.grey,
+                    onOpenHub: () {},
+                    onOpenMcpServers: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) =>
+                              McpServersScreen(serverService: mcpService),
+                        ),
+                      );
+                    },
+                    onOpenHistory: () {},
+                    onOpenSettings: () {},
+                    onOpenAbout: () {},
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final tiles = tester.widgetList<ListTile>(find.byType(ListTile)).toList();
+    expect(tiles.length, 5);
+    expect((tiles[0].title as Text).data, 'Personas & Skills Hub');
+    expect((tiles[1].title as Text).data, 'MCP Servers');
+    expect(find.byIcon(Icons.hub_outlined), findsOneWidget);
+
+    await tester.tap(find.text('MCP Servers'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(McpServersScreen), findsOneWidget);
+    expect(find.byType(FloatingActionButton), findsNothing);
+    expect(find.byType(AppBarActionPill), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(AppBarActionPill, 'New'));
+    await tester.pumpAndSettle();
+    expect(find.text('Add MCP Server'), findsOneWidget);
+
+    PersonaMemoryService().configureForTest(
+      initialMemories: {
+        'general_assistant': PersonaMemoryState(personaId: 'general_assistant'),
+      },
+      skipDiskIo: true,
+    );
+    RoutineService().configureForTest(
+      initialRoutines: const [],
+      skipDiskIo: true,
+    );
+    addTearDown(() {
+      PersonaMemoryService().configureForTest(
+        initialMemories: const {},
+        skipDiskIo: true,
+      );
+      RoutineService().configureForTest(
+        initialRoutines: const [],
+        skipDiskIo: true,
+      );
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SkillsPersonasScreen(aiService: _ConfiguredStubAiService()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Hub Actions'));
+    await tester.pumpAndSettle();
+    expect(find.text('MCP Servers...'), findsNothing);
+    expect(find.text('Export Bundle...'), findsOneWidget);
+    expect(find.text('Import Bundle...'), findsOneWidget);
   });
 }
