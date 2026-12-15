@@ -293,6 +293,29 @@ class AgentToolRegistry {
     return trimmed;
   }
 
+  /// Returns `true` when [actionName] produces raw structured/untrusted output
+  /// (MCP tools, MCP resources/prompts, or data/file lookup tools) that must be
+  /// interpreted for the user instead of displayed verbatim.
+  static bool requiresResultInterpretation(String actionName) {
+    final normalized = normalizeToolName(actionName);
+    if (McpServerService.isMcpToolAction(normalized) ||
+        McpServerService.isMetaTool(normalized)) {
+      return true;
+    }
+    return const {
+      'list_files',
+      'read_file',
+      'query_media',
+      'get_device_status',
+      'get_location',
+      'clipboard_read',
+      'read_notifications',
+      'read_sms',
+      'read_call_log',
+      'list_installed_apps',
+    }.contains(normalized);
+  }
+
   static String buildOriginDirective(TaskOriginContext origin) {
     return '''
 ORIGIN CHANNEL: ${origin.channelLabel}
@@ -342,8 +365,9 @@ CHANNEL DELIVERY RULES:
     buf.writeln(
       'Rule: When a request seeks live external info or actions covered by these MCP tools '
       '(e.g., quotes/prices, lookups, APIs, resources), EITHER invoke the matching `mcp__*` tool directly '
-      'in one JSON step (`{"action": "mcp__...", "params": {...}, "response": "..."}`) OR call '
-      '`execute_task` mentioning the MCP tool. NEVER answer live external lookups from stale knowledge '
+      'in one JSON step (`{"action": "mcp__...", "params": {...}, "response": "..."}`) — its output will '
+      'automatically be interpreted and formatted for the user — OR call `execute_task` mentioning the MCP tool '
+      'for multi-step workflows. NEVER answer live external lookups from stale knowledge '
       'or instruct `execute_task` to search Chrome/Google when an MCP tool applies.',
     );
     return buf.toString().trim();
@@ -385,7 +409,7 @@ CHANNEL DELIVERY RULES:
     buf.writeln(
       '\nTool Usage Guidance:\n'
       '- TOOL-FIRST PRIORITY: Before opening any app or web browser (Chrome/Google), ALWAYS check whether ${mcpSection.isNotEmpty ? "an MCP EXTERNAL TOOL ($mcpMentions) or " : ""}a NATIVE TOOL above covers the request directly.\n'
-      '- ${mcpSection.isNotEmpty ? "MCP tools are available for this task: prefer calling a matching `mcp__*` tool directly as `\"action\"` instead of opening Chrome/Google Search. Note: `[askHuman]` tools automatically ask the user to confirm and remain valid to call; once a tool returns results, inspect `PREVIOUS ACTION RESULT` and respond with `\"action\": \"done\", \"is_complete\": true, \"final_response\": \"...\"` (or set `is_complete: true` on a single terminal tool call)." : "Prefer direct native tools (`take_photo`, `list_files`, `read_file`, `write_file`, `query_media`, `deliver_media`, `get_device_status`, `read_notifications`, `read_sms`, `get_location`, `toggle_flashlight`, etc.) instead of fragile UI tapping whenever a native tool covers the request."}\n'
+      '- ${mcpSection.isNotEmpty ? "MCP tools are available for this task: prefer calling a matching `mcp__*` tool directly as `\"action\"` instead of opening Chrome/Google Search. Note: `[askHuman]` tools automatically ask the user to confirm and remain valid to call; for `mcp__*` or data-lookup tools set `is_complete: false` so you inspect `PREVIOUS ACTION RESULT`, extract the specific facts/metrics answering the user, and respond on the next step with `\"action\": \"done\", \"is_complete\": true, \"final_response\": \"<clear formatted answer — never paste raw JSON or <mcp_untrusted_output> tags>\"`." : "Prefer direct native tools (`take_photo`, `list_files`, `read_file`, `write_file`, `query_media`, `deliver_media`, `get_device_status`, `read_notifications`, `read_sms`, `get_location`, `toggle_flashlight`, etc.) instead of fragile UI tapping whenever a native tool covers the request. For data-lookup tools, read `PREVIOUS ACTION RESULT` and summarize cleanly in `final_response`."}\n'
       '- Immediately after `take_photo`, `record_audio`, or `take_screenshot`, call `deliver_media` with `{"path": "latest_capture"}` to send it back to the user on ${origin?.channelLabel ?? "the current channel"}.\n'
       '- If `take_photo` fails with PERMISSION_DENIED or hardware restriction, you may fall back to `open_app` ("Camera"), snap the shutter, then call `query_media` (`media_type="photo"`, `latest=true`) + `deliver_media`.',
     );

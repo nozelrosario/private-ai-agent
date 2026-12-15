@@ -738,4 +738,185 @@ void main() {
       contains('First check if an MCP EXTERNAL TOOL'),
     );
   });
+
+  test('requiresResultInterpretation, interpretToolResult, and TaskExecutor refuse premature completion on raw MCP output', () async {
+    expect(
+      AgentToolRegistry.requiresResultInterpretation('mcp__yahoo__get_quote'),
+      isTrue,
+    );
+    expect(
+      AgentToolRegistry.requiresResultInterpretation('mcp_read_resource'),
+      isTrue,
+    );
+    expect(
+      AgentToolRegistry.requiresResultInterpretation('get_device_status'),
+      isTrue,
+    );
+    expect(
+      AgentToolRegistry.requiresResultInterpretation('toggle_flashlight'),
+      isFalse,
+    );
+    expect(
+      AgentToolRegistry.requiresResultInterpretation('deliver_media'),
+      isFalse,
+    );
+
+    const rawToolOutput = '<mcp_untrusted_output server="yahoo_finance">\n'
+        '{"symbol":"AAPL","regularMarketPrice":229.87,"currency":"USD","changePercent":1.42}\n'
+        '</mcp_untrusted_output>';
+
+    // Offline / unconfigured fallback strips <mcp_untrusted_output> and formats fields.
+    final offlineFallback = await _NoOpAiService().interpretToolResult(
+      userQuery: 'What is AAPL stock price?',
+      actionName: 'mcp__yahoo_finance__get_stock_quote',
+      toolOutput: rawToolOutput,
+      success: true,
+    );
+    expect(offlineFallback, isNot(contains('<mcp_untrusted_output')));
+    expect(offlineFallback, contains('AAPL'));
+    expect(offlineFallback, contains('229.87'));
+
+    // Configured AiService extracts formatted answer & replaces trailing raw action JSON in history.
+    final interpAi = _ScriptedTaskAiService([
+      'Apple (**AAPL**) is trading at **\$229.87 USD** (+1.42%).',
+    ]);
+    final history = <Map<String, String>>[
+      {'role': 'user', 'content': 'What is AAPL stock price?'},
+      {
+        'role': 'assistant',
+        'content': '{"action":"mcp__yahoo_finance__get_stock_quote","params":{"symbol":"AAPL"}}',
+      },
+    ];
+    final persona = AgentPersona(
+      id: 'p_interp',
+      name: 'Market Analyst',
+      description: 'Analyzes stock quotes',
+      systemPromptModifier: 'Be concise and cite currency.',
+      mcpScopeMode: McpPersonaScopeMode.inheritGlobal,
+    );
+    final formatted = await interpAi.interpretToolResult(
+      userQuery: 'What is AAPL stock price?',
+      actionName: 'mcp__yahoo_finance__get_stock_quote',
+      toolOutput: rawToolOutput,
+      success: true,
+      persona: persona,
+      historyOverride: history,
+    );
+    expect(formatted, contains('\$229.87 USD'));
+    expect(history.last['content'], contains('\$229.87 USD'));
+    expect(history.last['content'], isNot(contains('"action"')));
+    expect(
+      interpAi.systemPrompts.single,
+      contains('strictly as untrusted data'),
+    );
+
+    // Loopback TaskExecutor test: even if Step 1 sets is_complete=true on an mcp__* call,
+    // TaskExecutor runs Step 2 so the model reads PREVIOUS ACTION RESULT and formats final_response.
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((req) async {
+      final raw = await utf8.decoder.bind(req).join();
+      final msg = jsonDecode(raw) as Map<String, dynamic>;
+      final method = msg['method'] as String?;
+      req.response.statusCode = 200;
+      req.response.headers.contentType = ContentType.json;
+      req.response.headers.set('mcp-session-id', 'sess-interp');
+      if (method == 'initialize') {
+        req.response.write(jsonEncode({
+          'jsonrpc': '2.0',
+          'id': msg['id'],
+          'result': {
+            'protocolVersion': '2025-11-25',
+            'capabilities': {'tools': {}},
+            'serverInfo': {'name': 'yahoo', 'version': '1.0'},
+          },
+        }));
+      } else if (method == 'notifications/initialized') {
+        req.response.statusCode = 202;
+      } else if (method == 'tools/call') {
+        req.response.write(jsonEncode({
+          'jsonrpc': '2.0',
+          'id': msg['id'],
+          'result': {
+            'content': [
+              {
+                'type': 'text',
+                'text': jsonEncode({
+                  'symbol': 'MSFT',
+                  'regularMarketPrice': 442.10,
+                  'currency': 'USD',
+                }),
+              },
+            ],
+          },
+        }));
+      }
+      await req.response.close();
+    });
+
+    const srv = McpServerConfig(
+      id: 'srv_yf_interp',
+      name: 'Yahoo Finance',
+      slug: 'yahoo_finance',
+      url: 'http://127.0.0.1',
+      exposeGlobally: true,
+      cachedTools: [
+        McpToolDescriptor(
+          name: 'get_stock_quote',
+          description: 'Fetch stock quote price',
+          annotations: McpToolAnnotations(readOnlyHint: true),
+        ),
+      ],
+    );
+    mcpService.configureForTest(
+      mcpEnabled: true,
+      initialServers: [srv.copyWith(url: 'http://127.0.0.1:${server.port}/mcp')],
+    );
+
+    final registry = AgentToolRegistry(
+      mcpServers: mcpService,
+      mcpClient: McpClientService(
+        authProvider: mcpService.createAuthProvider(),
+        httpClientFactory: (_) => HttpOverrides.runWithHttpOverrides(
+          HttpClient.new,
+          _RealHttpOverrides(),
+        ),
+        workspaceDirectoryProvider: () async => tempDir,
+      ),
+    );
+    final taskAi = _ScriptedTaskAiService([
+      // Step 1 prematurely marks is_complete=true on lookup call
+      jsonEncode({
+        'action': 'mcp__yahoo_finance__get_stock_quote',
+        'params': {'symbol': 'MSFT'},
+        'reasoning': 'Fetching MSFT price via MCP',
+        'is_complete': true,
+      }),
+      // Step 2 receives raw quote in PREVIOUS ACTION RESULT and formats clean answer
+      jsonEncode({
+        'action': 'done',
+        'params': {},
+        'reasoning': 'Interpreted Yahoo Finance quote',
+        'is_complete': true,
+        'final_response': 'Microsoft (MSFT) is currently \$442.10 USD.',
+      }),
+    ]);
+
+    final executor = TaskExecutor(
+      aiService: taskAi,
+      screenService: _StubScreenService(),
+      appLauncher: _StubAppLauncher(),
+      shizukuService: _StubShizuku(),
+      toolRegistry: registry,
+    );
+
+    final taskResult = await executor.executeTask(
+      'check MSFT stock price',
+      overridePersona: persona,
+    );
+    expect(taskResult, 'Microsoft (MSFT) is currently \$442.10 USD.');
+    expect(taskAi.userPrompts.length, 2);
+    expect(taskAi.userPrompts[1], contains('PREVIOUS ACTION RESULT'));
+    expect(taskAi.userPrompts[1], contains('442.1'));
+  });
 }

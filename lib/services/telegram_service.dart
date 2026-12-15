@@ -1499,6 +1499,38 @@ class TelegramService {
           }
         }
 
+        final rawDetails = result.details?.trim() ?? '';
+        String? interpretedContent;
+        if (action.action != 'execute_task' &&
+            AgentToolRegistry.requiresResultInterpretation(action.action) &&
+            rawDetails.isNotEmpty) {
+          interpretedContent = await _racePreQueue(
+            _aiService.interpretToolResult(
+              userQuery: decision.effectiveQuery,
+              actionName: action.action,
+              toolOutput: rawDetails,
+              success: result.success,
+              persona: chosenPersona,
+              preActionResponse: action.response,
+              historyOverride: _telegramConversationHistory,
+            ),
+            reqGen,
+            preQueueCancel,
+          );
+          if (reqGen != _requestGeneration || preQueueCancel.isCompleted) {
+            return;
+          }
+        }
+
+        final replyBody = interpretedContent != null &&
+                interpretedContent.trim().isNotEmpty
+            ? interpretedContent.trim()
+            : (rawDetails.isNotEmpty
+                  ? rawDetails
+                  : (action.response.trim().isNotEmpty
+                        ? action.response.trim()
+                        : 'Done.'));
+
         if (action.action != 'execute_task' && result.success) {
           unawaited(PersonaMemoryService().recordExecution(
             persona: chosenPersona,
@@ -1506,13 +1538,10 @@ class TelegramService {
             source: 'telegram',
             goalOrQuery: decision.effectiveQuery,
             outcome: 'success',
-            finalReply: result.details ?? action.response,
+            finalReply: replyBody,
           ));
         }
 
-        final replyBody = result.details != null && result.details!.trim().isNotEmpty
-            ? result.details!.trim()
-            : (action.response.trim().isNotEmpty ? action.response.trim() : 'Done.');
         final statusPrefix = result.success ? '✅' : '⚠️';
         final finalText = '$statusPrefix [${chosenPersona.name}]\n$replyBody';
         onUiMessage?.call('assistant', finalText);

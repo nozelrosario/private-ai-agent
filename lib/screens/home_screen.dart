@@ -344,27 +344,51 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               _suspendHomeTaskForHumanInput(req, waitFn),
           hitlChannelLabel: 'In-App',
         );
+        if (chatGen != _chatRequestGeneration || !mounted) return;
+
+        final rawDetails = result.details?.trim() ?? '';
+        String? interpretedContent;
+        final shouldInterpret = action.action != 'execute_task' &&
+            AgentToolRegistry.requiresResultInterpretation(action.action) &&
+            rawDetails.isNotEmpty;
+        if (shouldInterpret) {
+          interpretedContent = await _aiService.interpretToolResult(
+            userQuery: effectiveQuery,
+            actionName: action.action,
+            toolOutput: rawDetails,
+            success: result.success,
+            persona: activePersona,
+            preActionResponse: action.response,
+          );
+          if (chatGen != _chatRequestGeneration || !mounted) return;
+        }
 
         final preferToolDetails = action.action == 'execute_task' ||
             McpServerService.isMcpToolAction(action.action) ||
             AgentToolRegistry.isDynamicTool(action.action);
-        final successContent = preferToolDetails &&
-                result.details != null &&
-                result.details!.trim().isNotEmpty
-            ? result.details!.trim()
+        final resolvedToolText = interpretedContent != null &&
+                interpretedContent.trim().isNotEmpty
+            ? interpretedContent.trim()
+            : rawDetails;
+        final successContent = preferToolDetails && resolvedToolText.isNotEmpty
+            ? resolvedToolText
             : (action.response.isNotEmpty
                   ? action.response
-                  : (result.details ?? 'Done.'));
+                  : (rawDetails.isNotEmpty ? rawDetails : 'Done.'));
+        final displayContent = result.success
+            ? successContent
+            : (interpretedContent != null &&
+                      interpretedContent.trim().isNotEmpty
+                  ? '⚠️ ${interpretedContent.trim()}'
+                  : (action.response.isNotEmpty
+                        ? '${action.response}\n\n⚠️ ${result.details}'
+                        : '⚠️ ${result.details}'));
 
         setState(() {
           _messages.add(
             ChatMessage(
               role: 'assistant',
-              content: result.success
-                  ? successContent
-                  : (action.response.isNotEmpty
-                        ? '${action.response}\n\n⚠️ ${result.details}'
-                        : '⚠️ ${result.details}'),
+              content: displayContent,
               actionResult: result,
               personaName: activePersona.name,
             ),
@@ -373,16 +397,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _sendOverlayEvent(
           'OVERLAY_TASK_FINISHED',
           result.success
-              ? (result.details ?? 'Task complete.')
-              : 'Task failed: ${result.details ?? 'Unknown error'}',
+              ? successContent
+              : 'Task failed: ${resolvedToolText.isNotEmpty ? resolvedToolText : 'Unknown error'}',
         );
         if (action.action != 'execute_task') {
           await _notificationService.showTaskCompleteNotification(
             result.success ? 'Task Completed' : 'Task Failed',
-            result.details ??
-                (result.success
-                    ? 'Agent finished its goal.'
-                    : 'Agent could not complete the task.'),
+            resolvedToolText.isNotEmpty
+                ? resolvedToolText
+                : (result.success
+                      ? 'Agent finished its goal.'
+                      : 'Agent could not complete the task.'),
           );
           if (result.success) {
             unawaited(PersonaMemoryService().recordExecution(
@@ -391,7 +416,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               source: 'chat',
               goalOrQuery: effectiveQuery,
               outcome: 'success',
-              finalReply: result.details ?? action.response,
+              finalReply: successContent,
             ));
           }
         }

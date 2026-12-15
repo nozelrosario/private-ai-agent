@@ -1597,10 +1597,13 @@ $stepQuestion''';
           );
           skipNextScreenStall = true;
 
-          if (isComplete && toolResult.success) {
+          final mustInterpretInNextStep =
+              AgentToolRegistry.requiresResultInterpretation(action) &&
+              step + 1 < _aiService.maxSteps;
+          if (isComplete && toolResult.success && !mustInterpretInNextStep) {
             final rawDone = finalResponse.isNotEmpty
                 ? finalResponse
-                : toolResult.message;
+                : AiService.formatRawToolFallback(toolResult.message);
             final safeFinal = _redactSensitiveText(rawDone, sensitiveValues);
             await _notificationService.showTaskCompleteNotification(
               'Task Completed',
@@ -3701,9 +3704,14 @@ ${hasEligibleMcp ? 'Step ${step + 1}/$maxSteps. First check if an MCP EXTERNAL T
               )) {
             recipeStepIndex++;
           }
-          if (isComplete) {
+          final mustInterpretInNextStep =
+              AgentToolRegistry.requiresResultInterpretation(action) &&
+              step + 1 < maxSteps;
+          if (isComplete && !mustInterpretInNextStep) {
             final safeFinal = _redactSensitiveText(
-              finalResponse.isNotEmpty ? finalResponse : toolResult.message,
+              finalResponse.isNotEmpty
+                  ? finalResponse
+                  : AiService.formatRawToolFallback(toolResult.message),
               sensitiveValues,
             );
             await logTerminalHistory('Success', step + 1);
