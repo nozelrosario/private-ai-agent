@@ -11,6 +11,7 @@ import 'package:private_agent/models/mcp_server.dart';
 import 'package:private_agent/models/persona_memory.dart';
 import 'package:private_agent/screens/home_screen.dart';
 import 'package:private_agent/screens/mcp_server_inspector_screen.dart';
+import 'package:private_agent/screens/mcp_server_sheet.dart';
 import 'package:private_agent/screens/mcp_servers_screen.dart';
 import 'package:private_agent/screens/persona_editor_screen.dart';
 import 'package:private_agent/screens/settings_screen.dart';
@@ -403,7 +404,8 @@ void main() {
 
     await tester.tap(find.widgetWithText(AppBarActionPill, 'New'));
     await tester.pumpAndSettle();
-    expect(find.text('Add MCP Server'), findsOneWidget);
+    expect(find.byType(McpServerSheet), findsOneWidget);
+    expect(find.text('Add MCP Server'), findsNWidgets(2));
 
     PersonaMemoryService().configureForTest(
       initialMemories: {
