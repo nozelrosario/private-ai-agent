@@ -161,6 +161,8 @@ class _FakeEcosystemAiService extends AiService {
   Future<String> sendMessage(
     String message, {
     bool isAgentMode = true,
+    AgentPersona? persona,
+    TaskOriginContext? origin,
     String? systemPromptAppendix,
     double? temperatureOverride,
     String? memoryContext,

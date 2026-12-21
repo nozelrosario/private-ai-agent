@@ -393,3 +393,23 @@ flowchart TD
     Workbench --> Offline["Offline Deterministic Pass (0 HTTP Calls, Router/Expansion/Gates)"]
     Workbench --> OptLlm["Optional LLM Single-Step Decision Pass (Read-Only Memory, Cancellation)"]
 ```
+
+---
+
+## 11. MCP Client Integration & Safety Pipeline (#38)
+
+```mermaid
+flowchart TD
+    UI["McpServersScreen / Sheet / Inspector"] --> Store["McpServerService (mcp_enabled=false, mcp_allow_background=false)"]
+    Store --> Files["mcp_servers.json (Config/Cache) + mcp_secrets.json (0600, Excluded from Bundles/Backup)"]
+    Store --> Map["Deterministic 64-char Tool Map (mcp__slug__tool) + Active McpCancelToken Pool"]
+
+    Persona["AgentPersona (inheritGlobal / custom / none)"] --> Gate{"AgentToolRegistry Gate"}
+    Origin["TaskOriginContext (Interactive vs routineAutomated)"] --> Gate
+    Gate -->|"Global Off / Server Off / Routine AskHuman"| FailClosed["Fail-Closed Denial"]
+    Gate -->|"Eligible + Interactive HITL Approved or Auto-Allow"| Client["McpClientService (dart:io HttpClient)"]
+
+    Client -->|"Streamable HTTP"| HTTP["POST + Mcp-Session-Id + 404 Re-Init + DELETE Teardown"]
+    Client -->|"auto Fallback / Legacy SSE"| SSE["GET SSE Stream + Same-Origin POST Endpoint + -32601 Server RPC"]
+    HTTP & SSE --> Format["McpSecretRedactor Scrub + >12k Workspace Tmp Spill + <=5MB Capture Attachment"]
+```

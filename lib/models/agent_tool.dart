@@ -170,6 +170,7 @@ class AgentToolResult {
   final String message;
   final Map<String, dynamic> data;
   final TaskAttachment? attachment;
+  final List<TaskAttachment> attachments;
   final bool isDynamic;
 
   const AgentToolResult({
@@ -177,8 +178,22 @@ class AgentToolResult {
     required this.message,
     this.data = const {},
     this.attachment,
+    this.attachments = const [],
     this.isDynamic = true,
   });
+
+  List<TaskAttachment> get allAttachments {
+    if (attachments.isEmpty && attachment == null) return const [];
+    if (attachment == null) return attachments;
+    if (attachments.isEmpty) return [attachment!];
+    final seenPaths = <String>{};
+    final out = <TaskAttachment>[];
+    for (final a in [attachment!, ...attachments]) {
+      if (a.path.isNotEmpty && !seenPaths.add(a.path)) continue;
+      out.add(a);
+    }
+    return out;
+  }
 }
 
 class AgentToolDefinition {

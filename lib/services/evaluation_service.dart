@@ -4,11 +4,13 @@ import '../models/agent_tool.dart';
 import '../models/autonomous_routine.dart';
 import '../models/custom_skill.dart';
 import '../models/golden_test.dart';
+import '../models/mcp_server.dart';
 import '../models/routine_trigger.dart';
 import 'agent_tool_registry.dart';
 import 'ai_service.dart';
 import 'app_launcher_service.dart';
 import 'custom_skill_service.dart';
+import 'mcp_server_service.dart';
 import 'persona_memory_service.dart';
 import 'persona_router_service.dart';
 import 'persona_service.dart';
@@ -237,6 +239,18 @@ class EvaluationService {
             ? 'On (${candidate.memoryConfig.maxPromptChars} chars)'
             : 'Off',
       ),
+      _fieldDiff(
+        'MCP Scope',
+        original == null
+            ? '—'
+            : _formatPersonaMcpScope(original),
+        _formatPersonaMcpScope(candidate),
+      ),
+      _fieldDiff(
+        'MCP Usage Guidance',
+        original?.mcpUsageGuidance ?? '—',
+        candidate.mcpUsageGuidance ?? '—',
+      ),
     ];
 
     final origSet = original?.assignedSkillIds.toSet() ?? <String>{};
@@ -291,6 +305,9 @@ class EvaluationService {
       if (original.memoryConfig != candidate.memoryConfig) {
         highlights.add('Memory guardrails updated');
       }
+      if (_formatPersonaMcpScope(original) != _formatPersonaMcpScope(candidate)) {
+        highlights.add('MCP server/tool scoping updated');
+      }
     }
 
     return EvaluationDiffResult(
@@ -298,6 +315,19 @@ class EvaluationService {
       secondaryItems: skillItems,
       highlights: highlights,
     );
+  }
+
+  static String _formatPersonaMcpScope(AgentPersona persona) {
+    switch (persona.mcpScopeMode) {
+      case McpPersonaScopeMode.none:
+        return 'None (Disabled)';
+      case McpPersonaScopeMode.inheritGlobal:
+        return 'Inherit Global';
+      case McpPersonaScopeMode.custom:
+        final servers = persona.allowedMcpServerIds?.length ?? 0;
+        final tools = persona.allowedMcpTools?.length ?? 0;
+        return 'Custom ($servers server(s), $tools tool override(s))';
+    }
   }
 
   /// Dry-runs a sample prompt against [original] (if present) and [candidate]
@@ -1137,8 +1167,10 @@ Briefly describe (in 2-4 sentences) how you would handle or respond to the user 
         screenAutomation: ScreenAutomationService(),
         appLauncher: AppLauncherService(),
         shizuku: ShizukuService(),
+        mcpServers: McpServerService(),
       ),
       origin: TaskOriginContext.homeChat(),
+      persona: persona,
       includeNotifyUser: true,
       includeAskHuman: true,
     );

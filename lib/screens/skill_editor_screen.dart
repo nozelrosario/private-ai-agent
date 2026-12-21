@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../models/custom_skill.dart';
 import '../services/ai_service.dart';
 import '../services/custom_skill_service.dart';
+import '../services/mcp_server_service.dart';
 import '../services/persona_service.dart';
 import '../services/teach_mode_service.dart';
 import '../widgets/ai_composer_sheet.dart';
@@ -114,6 +115,7 @@ class _SkillEditorScreenState extends State<SkillEditorScreen>
       await _aiService.init();
     }
     await _skillService.init();
+    await McpServerService().init();
     if (!mounted) return;
     final selfId = widget.skillToEdit?.draftOfSkillId ?? widget.skillToEdit?.id;
     setState(() {
@@ -653,11 +655,43 @@ class _SkillEditorScreenState extends State<SkillEditorScreen>
     });
   }
 
+  Color _stepActionColor(String? actionType, HubPalette palette) {
+    if (actionType != null && McpServerService.isMcpToolAction(actionType)) {
+      return palette.tealFg;
+    }
+    return _getActionColor(actionType, palette);
+  }
+
+  IconData _stepActionIcon(String? actionType) {
+    if (actionType != null && McpServerService.isMcpToolAction(actionType)) {
+      return Icons.hub_outlined;
+    }
+    return _getActionIcon(actionType);
+  }
+
   void _openStepComposerDialog([RecipeStep? stepToEdit, int? editIndex]) {
     final palette = HubPalette.of(context);
+    final mcpService = McpServerService();
     String actionType =
         SkillActionTypes.normalize(stepToEdit?.actionTypeHint) ??
             SkillActionTypes.clickText;
+    final availableMcpTools = <String>{};
+    if (mcpService.mcpEnabled) {
+      for (final server in mcpService.servers) {
+        if (!server.isEnabled) continue;
+        for (final tool in server.cachedTools) {
+          if (server.disabledToolNames.contains(tool.name)) continue;
+          availableMcpTools.add(mcpService.exposedNameFor(server, tool.name));
+        }
+      }
+    }
+    final actionDropdownValues = <String>[
+      ...SkillActionTypes.canonicalValues,
+      ...availableMcpTools,
+    ];
+    if (!actionDropdownValues.contains(actionType)) {
+      actionDropdownValues.add(actionType);
+    }
     final instructCtrl =
         TextEditingController(text: stepToEdit?.instruction ?? '');
     final pkgCtrl =
@@ -713,6 +747,14 @@ class _SkillEditorScreenState extends State<SkillEditorScreen>
     }
 
     void updateGeneratedInstruction() {
+      if (McpServerService.isMcpToolAction(actionType)) {
+        if (actionType.startsWith('mcp__')) {
+          instructCtrl.text = 'Call MCP tool $actionType';
+        } else {
+          instructCtrl.text = 'Run ${SkillActionTypes.label(actionType)}';
+        }
+        return;
+      }
       switch (actionType) {
         case SkillActionTypes.openApp:
           final pkg = pkgCtrl.text.trim();
@@ -773,7 +815,7 @@ class _SkillEditorScreenState extends State<SkillEditorScreen>
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheetState) {
           final selectedSub = currentSubSkill();
-          final actionColor = _getActionColor(actionType, palette);
+          final actionColor = _stepActionColor(actionType, palette);
           return Padding(
             padding: EdgeInsets.only(
               left: 16,
@@ -788,7 +830,7 @@ class _SkillEditorScreenState extends State<SkillEditorScreen>
                 children: [
                   Row(
                     children: [
-                      Icon(_getActionIcon(actionType),
+                      Icon(_stepActionIcon(actionType),
                           color: actionColor, size: 20),
                       const SizedBox(width: 8),
                       Text(
@@ -809,15 +851,25 @@ class _SkillEditorScreenState extends State<SkillEditorScreen>
                     isExpanded: true,
                     decoration:
                         palette.inputDecoration(labelText: 'Action Type'),
-                    items: SkillActionTypes.canonicalValues.map((val) {
-                      final col = _getActionColor(val, palette);
+                    items: actionDropdownValues.map((val) {
+                      final col = _stepActionColor(val, palette);
+                      final isMissingMcp = val.startsWith('mcp__') &&
+                          !availableMcpTools.contains(val);
+                      final labelText = isMissingMcp
+                          ? '${SkillActionTypes.label(val)} (Disabled/Missing)'
+                          : SkillActionTypes.label(val);
                       return DropdownMenuItem(
                         value: val,
                         child: Row(
                           children: [
-                            Icon(_getActionIcon(val), color: col, size: 17),
+                            Icon(_stepActionIcon(val), color: col, size: 17),
                             const SizedBox(width: 8),
-                            Text(SkillActionTypes.label(val)),
+                            Expanded(
+                              child: Text(
+                                labelText,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
                           ],
                         ),
                       );
@@ -1671,8 +1723,8 @@ class _SkillEditorScreenState extends State<SkillEditorScreen>
                 final idx = entry.key;
                 final step = entry.value;
                 final actionColor =
-                    _getActionColor(step.actionTypeHint, palette);
-                final actionIcon = _getActionIcon(step.actionTypeHint);
+                    _stepActionColor(step.actionTypeHint, palette);
+                final actionIcon = _stepActionIcon(step.actionTypeHint);
 
                 return Padding(
                   padding:
@@ -1715,30 +1767,46 @@ class _SkillEditorScreenState extends State<SkillEditorScreen>
                                 ),
                               ),
                               const SizedBox(width: 6),
-                              MicroMetaPill(
-                                icon: actionIcon,
-                                label:
-                                    step.actionTypeHint?.toUpperCase() ?? 'ACTION',
-                                fg: actionColor,
-                                bg: actionColor.withValues(alpha: 0.14),
-                              ),
-                              if (step.targetAppPackage != null &&
-                                  step.targetAppPackage!.trim().isNotEmpty) ...[
-                                const SizedBox(width: 5),
-                                Expanded(
-                                  child: Align(
-                                    alignment: Alignment.centerLeft,
-                                    child: MicroMetaPill(
-                                      label: step.targetAppPackage!,
-                                      fg: palette.textSecondary,
-                                      bg: palette.neutralChipBg,
-                                      borderColor: palette.borderSubtle,
-                                      monospace: true,
+                              Expanded(
+                                child: Wrap(
+                                  spacing: 5,
+                                  runSpacing: 4,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    Builder(
+                                      builder: (_) {
+                                        final rawHint =
+                                            step.actionTypeHint ?? 'ACTION';
+                                        final badgeLabel =
+                                            rawHint.startsWith('mcp__')
+                                                ? SkillActionTypes.label(rawHint)
+                                                : rawHint.toUpperCase();
+                                        final compactBadge =
+                                            badgeLabel.length > 22
+                                                ? '${badgeLabel.substring(0, 19)}...'
+                                                : badgeLabel;
+                                        return MicroMetaPill(
+                                          icon: actionIcon,
+                                          label: compactBadge,
+                                          fg: actionColor,
+                                          bg: actionColor.withValues(alpha: 0.14),
+                                        );
+                                      },
                                     ),
-                                  ),
+                                    if (step.targetAppPackage != null &&
+                                        step.targetAppPackage!
+                                            .trim()
+                                            .isNotEmpty)
+                                      MicroMetaPill(
+                                        label: step.targetAppPackage!,
+                                        fg: palette.textSecondary,
+                                        bg: palette.neutralChipBg,
+                                        borderColor: palette.borderSubtle,
+                                        monospace: true,
+                                      ),
+                                  ],
                                 ),
-                              ] else
-                                const Spacer(),
+                              ),
                               if (step.requiresConfirmation)
                                 Padding(
                                   padding: const EdgeInsets.only(left: 4),

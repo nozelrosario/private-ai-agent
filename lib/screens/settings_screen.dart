@@ -16,12 +16,14 @@ import 'skill_editor_screen.dart';
 import 'persona_editor_screen.dart';
 import 'transfer_hub_screen.dart';
 import 'about_screen.dart';
+import 'mcp_servers_screen.dart';
 import 'package:flutter_overlay_window/flutter_overlay_window.dart';
 import '../config/feature_flags.dart';
 import '../config/flavor_config.dart';
 import '../services/hitl_settings_service.dart';
 import '../services/device_tools_service.dart';
 import '../services/hardware_settings_service.dart';
+import '../services/mcp_server_service.dart';
 import '../services/snapshot_settings_service.dart';
 import '../services/task_snapshot_service.dart';
 import '../widgets/compact_hub_ui.dart';
@@ -1411,6 +1413,42 @@ class _SettingsScreenState extends State<SettingsScreen>
 
           // Personas & Custom Skills Card
           _buildPersonasAndSkillsSettingsCard(isDark),
+
+          // MCP Servers (External Tools) Card
+          _buildSettingsCard(
+            icon: Icons.hub_outlined,
+            title: 'MCP Servers (External Tools)',
+            subtitle: 'Connect remote HTTPS or LAN MCP tool servers',
+            isDark: isDark,
+            children: [
+              ValueListenableBuilder<int>(
+                valueListenable: McpServerService().settingsChangedNotifier,
+                builder: (context, _, __) {
+                  final mcp = McpServerService();
+                  final activeCount =
+                      mcp.servers.where((s) => s.isEnabled).length;
+                  final statusText = mcp.mcpEnabled
+                      ? 'Enabled · $activeCount/${mcp.servers.length} active'
+                      : 'Disabled (default) · ${mcp.servers.length} configured';
+                  return ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Configure MCP Servers'),
+                    subtitle: Text(statusText),
+                    trailing:
+                        const Icon(Icons.arrow_forward_ios_rounded, size: 16),
+                    onTap: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => const McpServersScreen(),
+                        ),
+                      );
+                    },
+                  );
+                },
+              ),
+            ],
+          ),
 
           // 8. Task History Card
           _buildSettingsCard(

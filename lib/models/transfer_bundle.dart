@@ -3,6 +3,7 @@ import '../utils/json_helpers.dart';
 import 'agent_persona.dart';
 import 'autonomous_routine.dart';
 import 'custom_skill.dart';
+import 'mcp_server.dart';
 import 'persona_memory.dart';
 
 enum ImportConflictAction {
@@ -21,6 +22,7 @@ class TransferBundle {
   final List<AgentPersona> personas;
   final List<AutonomousRoutine> routines;
   final Map<String, PersonaMemoryState> personaMemories;
+  final List<McpToolRequirement> requiredMcpTools;
 
   TransferBundle({
     this.schema = currentSchema,
@@ -30,6 +32,7 @@ class TransferBundle {
     this.personas = const [],
     this.routines = const [],
     this.personaMemories = const {},
+    this.requiredMcpTools = const [],
   }) : exportedAt = exportedAt ?? DateTime.now();
 
   int get totalItems => skills.length + personas.length + routines.length;
@@ -47,6 +50,9 @@ class TransferBundle {
             for (final entry in personaMemories.entries)
               entry.key: entry.value.toJson(),
           },
+        if (requiredMcpTools.isNotEmpty)
+          'required_mcp_tools':
+              requiredMcpTools.map((r) => r.toJson()).toList(),
       };
 
   String toPrettyJson() => const JsonEncoder.withIndent('  ').convert(toJson());
@@ -118,6 +124,8 @@ class TransferBundle {
       personas: parseList('personas', AgentPersona.fromJson),
       routines: parseList('routines', AutonomousRoutine.fromJson),
       personaMemories: memories,
+      requiredMcpTools:
+          parseList('required_mcp_tools', McpToolRequirement.fromJson),
     );
   }
 }
@@ -201,6 +209,7 @@ class ImportReviewPlan {
   final List<ImportItemReview<CustomSkill>> skillReviews;
   final List<ImportItemReview<AgentPersona>> personaReviews;
   final List<ImportItemReview<AutonomousRoutine>> routineReviews;
+  List<McpToolRequirement> missingMcpRequirements;
   bool overwriteReplacesMemory;
 
   ImportReviewPlan({
@@ -208,6 +217,7 @@ class ImportReviewPlan {
     required this.skillReviews,
     required this.personaReviews,
     required this.routineReviews,
+    this.missingMcpRequirements = const [],
     this.overwriteReplacesMemory = true,
   });
 

@@ -16,6 +16,7 @@ import 'agent_tool_registry.dart';
 import 'ai_service.dart';
 import 'custom_skill_service.dart';
 import 'hitl_settings_service.dart';
+import 'mcp_server_service.dart';
 import 'persona_memory_service.dart';
 import 'persona_router_service.dart';
 import 'persona_service.dart';
@@ -1334,8 +1335,10 @@ class TelegramService {
       }
 
       // 9. Build Persona Ecosystem Context & Memory
+      await McpServerService().init();
+      final telegramOrigin = TaskOriginContext.telegram(chatId: chatId);
       final originDirective = AgentToolRegistry.buildOriginDirective(
-        TaskOriginContext.telegram(chatId: chatId),
+        telegramOrigin,
       );
       final personaSkillsCtx = _buildEcosystemContext(chosenPersona);
       final ecosystemContext = personaSkillsCtx.isNotEmpty
@@ -1351,6 +1354,8 @@ class TelegramService {
       final aiResponse = await _racePreQueue(
         _aiService.sendMessage(
           decision.effectiveQuery,
+          persona: chosenPersona,
+          origin: telegramOrigin,
           systemPromptAppendix: chosenPersona.systemPromptModifier,
           temperatureOverride: chosenPersona.temperatureOverride,
           memoryContext: memoryContext,
@@ -1494,6 +1499,38 @@ class TelegramService {
           }
         }
 
+        final rawDetails = result.details?.trim() ?? '';
+        String? interpretedContent;
+        if (action.action != 'execute_task' &&
+            AgentToolRegistry.requiresResultInterpretation(action.action) &&
+            rawDetails.isNotEmpty) {
+          interpretedContent = await _racePreQueue(
+            _aiService.interpretToolResult(
+              userQuery: decision.effectiveQuery,
+              actionName: action.action,
+              toolOutput: rawDetails,
+              success: result.success,
+              persona: chosenPersona,
+              preActionResponse: action.response,
+              historyOverride: _telegramConversationHistory,
+            ),
+            reqGen,
+            preQueueCancel,
+          );
+          if (reqGen != _requestGeneration || preQueueCancel.isCompleted) {
+            return;
+          }
+        }
+
+        final replyBody = interpretedContent != null &&
+                interpretedContent.trim().isNotEmpty
+            ? interpretedContent.trim()
+            : (rawDetails.isNotEmpty
+                  ? rawDetails
+                  : (action.response.trim().isNotEmpty
+                        ? action.response.trim()
+                        : 'Done.'));
+
         if (action.action != 'execute_task' && result.success) {
           unawaited(PersonaMemoryService().recordExecution(
             persona: chosenPersona,
@@ -1501,13 +1538,10 @@ class TelegramService {
             source: 'telegram',
             goalOrQuery: decision.effectiveQuery,
             outcome: 'success',
-            finalReply: result.details ?? action.response,
+            finalReply: replyBody,
           ));
         }
 
-        final replyBody = result.details != null && result.details!.trim().isNotEmpty
-            ? result.details!.trim()
-            : (action.response.trim().isNotEmpty ? action.response.trim() : 'Done.');
         final statusPrefix = result.success ? '✅' : '⚠️';
         final finalText = '$statusPrefix [${chosenPersona.name}]\n$replyBody';
         onUiMessage?.call('assistant', finalText);

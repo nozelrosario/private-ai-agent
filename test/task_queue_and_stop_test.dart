@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:private_agent/models/agent_persona.dart';
+import 'package:private_agent/models/agent_tool.dart';
 import 'package:private_agent/models/autonomous_routine.dart';
 import 'package:private_agent/models/custom_skill.dart';
 import 'package:private_agent/models/hitl_request.dart';
@@ -100,6 +101,8 @@ class _StubAiService extends AiService {
   Future<String> sendMessage(
     String message, {
     bool isAgentMode = true,
+    AgentPersona? persona,
+    TaskOriginContext? origin,
     String? systemPromptAppendix,
     double? temperatureOverride,
     String? memoryContext,

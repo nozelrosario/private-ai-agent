@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:developer' as developer;
+import 'package:flutter/foundation.dart';
 import 'ai_service.dart';
 import 'screen_automation_service.dart';
 import 'app_launcher_service.dart';
@@ -23,7 +24,10 @@ import 'routine_ledger_service.dart';
 import 'custom_skill_service.dart';
 import 'trigger_registry.dart';
 import '../models/agent_tool.dart';
+import '../models/mcp_server.dart';
 import 'agent_tool_registry.dart';
+import 'mcp_auth_provider.dart';
+import 'mcp_server_service.dart';
 import 'snapshot_settings_service.dart';
 import 'task_prompt_builder.dart';
 import 'task_snapshot_service.dart';
@@ -396,6 +400,7 @@ class TaskExecutor {
   /// Set to true to cancel the running task
   bool _cancelled = false;
   Completer<void>? _cancelCompleter;
+  McpCancelToken? _activeMcpCancelToken;
 
   /// Explicit outcome status of the latest [executeAutonomousRoutine] invocation:
   /// `'success'`, `'failed'`, `'cancelled'`, `'timeout'`, `'hitl_timeout'`, or `'max_steps'`.
@@ -432,6 +437,7 @@ class TaskExecutor {
   /// Cancel the currently running task — takes effect immediately
   void cancel() {
     _cancelled = true;
+    _activeMcpCancelToken?.cancel('Task cancelled');
     final completer = _cancelCompleter;
     if (completer != null && !completer.isCompleted) {
       completer.complete();
@@ -482,10 +488,71 @@ class TaskExecutor {
     return TaskOriginContext.homeChat();
   }
 
-  String _buildTaskSystemPrompt() {
+  String _buildPersonaPromptModifier(
+    AgentPersona persona, {
+    required bool hasEligibleMcp,
+  }) {
+    final buf = StringBuffer();
+    if (persona.systemPromptModifier.trim().isNotEmpty) {
+      buf.writeln('\nPERSONA INSTRUCTIONS (${persona.name}):');
+      buf.writeln(persona.systemPromptModifier.trim());
+    }
+    if (hasEligibleMcp &&
+        persona.mcpUsageGuidance != null &&
+        persona.mcpUsageGuidance!.trim().isNotEmpty) {
+      buf.writeln('\nPERSONA MCP USAGE RULES (${persona.name}):');
+      buf.writeln(persona.mcpUsageGuidance!.trim());
+    }
+    return buf.toString();
+  }
+
+  static bool _shouldBypassSkillReplayForMcp(
+    SavedSkill skill, {
+    required bool hasEligibleMcp,
+  }) {
+    if (!hasEligibleMcp) return false;
+    final hasDynamicStep = skill.steps.any(
+      (s) => AgentToolRegistry.isDynamicTool(s.action),
+    );
+    if (hasDynamicStep) return false;
+    for (final step in skill.steps) {
+      if (step.action == 'open_app') {
+        final app = (step.params['app_name']?.toString() ?? '').toLowerCase();
+        if (app.contains('chrome') ||
+            app.contains('google') ||
+            app.contains('browser') ||
+            app.contains('firefox') ||
+            app.contains('edge') ||
+            app.contains('safari')) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  @visibleForTesting
+  static bool shouldBypassSkillReplayForMcpForTest(
+    SavedSkill skill, {
+    required bool hasEligibleMcp,
+  }) =>
+      _shouldBypassSkillReplayForMcp(skill, hasEligibleMcp: hasEligibleMcp);
+
+  @visibleForTesting
+  List<ActionStep>? getNavigationShortcutForTest(
+    String goal, {
+    bool allowGenericBrowserShortcut = true,
+  }) =>
+      _getNavigationShortcut(
+        goal,
+        allowGenericBrowserShortcut: allowGenericBrowserShortcut,
+      );
+
+  String _buildTaskSystemPrompt({AgentPersona? persona}) {
     return TaskPromptBuilder.buildTaskSystemPrompt(
       toolRegistry: _toolRegistry,
       origin: _effectiveOriginContext,
+      persona: persona,
       includeNotifyUser: onNotifyHuman != null,
       includeAskHuman: onHumanInputRequired != null,
       hitlChannelLabel: hitlChannelLabel,
@@ -493,13 +560,7 @@ class TaskExecutor {
   }
 
   static String _redactSensitiveText(String text, List<String> secrets) {
-    var out = text;
-    for (final s in secrets) {
-      if (s.isNotEmpty) {
-        out = out.replaceAll(s, '[REDACTED]');
-      }
-    }
-    return out;
+    return McpSecretRedactor.scrubText(text, extraSecrets: secrets);
   }
 
   static String _formatWaitDurationForPrompt(int? durationMs) {
@@ -566,9 +627,6 @@ class TaskExecutor {
         (PersonaService().isAutoPersonaMode
             ? PersonaService().getDefaultFallbackPersona()
             : PersonaService().getActivePersona());
-    final personaModifier = effectivePersona.systemPromptModifier.trim().isNotEmpty
-        ? '\nPERSONA INSTRUCTIONS (${effectivePersona.name}):\n${effectivePersona.systemPromptModifier.trim()}\n'
-        : '';
 
     await ScreenAutomationService.logToNative(
       "[TaskExecutor] executeTask() CALLED with goal: $userGoal (sandbox=$isSandboxMode, persona=${effectivePersona.id})",
@@ -592,6 +650,15 @@ class TaskExecutor {
     );
 
     await SnapshotSettingsService().init();
+    await McpServerService().init();
+    final hasEligibleMcp = _toolRegistry.hasEligibleMcpCapabilities(
+      persona: effectivePersona,
+      origin: _effectiveOriginContext,
+    );
+    final personaModifier = _buildPersonaPromptModifier(
+      effectivePersona,
+      hasEligibleMcp: hasEligibleMcp,
+    );
     final visual = _RunVisualTracker(
       runId: (runId != null && runId.isNotEmpty)
           ? runId
@@ -665,10 +732,16 @@ class TaskExecutor {
         }
       }
 
-      // Check skill memory first (bypassed during sandbox evaluation runs)
+      // Check skill memory first (bypassed during sandbox runs or when a
+      // cached browser macro would shadow newly enabled MCP tools).
       final savedSkill =
           isSandboxMode ? null : await _skillMemory.findSkill(userGoal);
-      if (savedSkill != null && savedSkill.isReliable) {
+      if (savedSkill != null &&
+          savedSkill.isReliable &&
+          !_shouldBypassSkillReplayForMcp(
+            savedSkill,
+            hasEligibleMcp: hasEligibleMcp,
+          )) {
         _report(
           'Found saved skill! Replaying ${savedSkill.steps.length} steps...',
         );
@@ -736,7 +809,10 @@ class TaskExecutor {
       // Smart pre-launch shortcuts: execute common UI sequences without LLM
       // Skipped when executing a Custom Skill recipe, sandbox run, or without Accessibility.
       final shortcut = (_hasAccessibility && activeRecipe == null && !isSandboxMode)
-          ? _getNavigationShortcut(userGoal)
+          ? _getNavigationShortcut(
+              userGoal,
+              allowGenericBrowserShortcut: !hasEligibleMcp,
+            )
           : null;
       String lastAction = '';
       String lastExactActionKey = '';
@@ -954,12 +1030,16 @@ class TaskExecutor {
         if (_cancelled) return 'Task cancelled.';
         final memoryBlock = memoryContext.isNotEmpty ? '\n$memoryContext\n' : '';
 
+        final stepQuestion = hasEligibleMcp
+            ? 'Step ${step + 1}/${_aiService.maxSteps}. First check if an MCP EXTERNAL TOOL (`mcp__*`) or NATIVE TOOL handles this request directly before touching Chrome/Google Search or UI. Otherwise inspect the screen dump and coordinates. What is the next action?'
+            : 'Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. What is the next action?';
+
         final prompt =
             '''TASK: $userGoal
 $personaModifier$memoryBlock$recipeDirective$historyBlock
 CURRENT SCREEN TEXT DUMP:
 $screenContent$prevResultStr$failureHint
-Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. What is the next action?''';
+$stepQuestion''';
 
         final scrubbedPrompt = _redactSensitiveText(prompt, sensitiveValues);
         inFlightStepDebug = _aiService.enableVerbosePromptTrace
@@ -1001,7 +1081,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
           final aiFuture = AiService.runWithCancellationCheck(
             () => _cancelled,
             () => _aiService.sendTaskMessage(
-              _buildTaskSystemPrompt(),
+              _buildTaskSystemPrompt(persona: effectivePersona),
               prompt,
               temperatureOverride: effectivePersona.temperatureOverride,
             ),
@@ -1038,7 +1118,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
 
           await _logExecutionDiagnostic(
             'RAW_AI_RESPONSE_STEP_${step + 1}',
-            '(${elapsedMs}ms)\n$response',
+            '(${elapsedMs}ms)\n${_redactSensitiveText(response, sensitiveValues)}',
           );
         } catch (e) {
           llmStopwatch.stop();
@@ -1109,7 +1189,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
               AiService.runWithCancellationCheck(
                 () => _cancelled,
                 () => _aiService.sendTaskMessage(
-                  _buildTaskSystemPrompt(),
+                  _buildTaskSystemPrompt(persona: effectivePersona),
                   prompt,
                   temperatureOverride: effectivePersona.temperatureOverride,
                 ),
@@ -1187,7 +1267,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
         final action = isDuplicatePostRecipeSend ? 'done' : rawAction;
 
         developer.log(
-          '=== PARSED ACTION ===\nAction: $action\nParams: $params\nReasoning: $reasoning\nIs Complete: $isComplete',
+          '=== PARSED ACTION ===\nAction: $action\nParams: ${_redactParams(params, sensitiveValues)}\nReasoning: ${_redactSensitiveText(reasoning, sensitiveValues)}\nIs Complete: $isComplete',
           name: 'PrivateAgent',
         );
 
@@ -1450,6 +1530,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
             action,
             params,
             taskTitle: userGoal,
+            persona: effectivePersona,
             runStopwatch: runStopwatch,
           );
           if (_cancelled) {
@@ -1516,10 +1597,13 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
           );
           skipNextScreenStall = true;
 
-          if (isComplete && toolResult.success) {
+          final mustInterpretInNextStep =
+              AgentToolRegistry.requiresResultInterpretation(action) &&
+              step + 1 < _aiService.maxSteps;
+          if (isComplete && toolResult.success && !mustInterpretInNextStep) {
             final rawDone = finalResponse.isNotEmpty
                 ? finalResponse
-                : toolResult.message;
+                : AiService.formatRawToolFallback(toolResult.message);
             final safeFinal = _redactSensitiveText(rawDone, sensitiveValues);
             await _notificationService.showTaskCompleteNotification(
               'Task Completed',
@@ -2332,7 +2416,10 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
   /// Returns predefined navigation steps for purely UI-driven tasks.
   /// Avoids intercepting tasks better served by native tools (camera, files,
   /// battery/status, notifications, SMS, call logs, Wi-Fi/Bluetooth toggles).
-  List<ActionStep>? _getNavigationShortcut(String goal) {
+  List<ActionStep>? _getNavigationShortcut(
+    String goal, {
+    bool allowGenericBrowserShortcut = true,
+  }) {
     final lower = goal.toLowerCase();
 
     if (lower.contains('dark mode') || lower.contains('dark theme')) {
@@ -2352,7 +2439,9 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
       ],
       'YouTube': ['youtube'],
       'WhatsApp': ['whatsapp'],
-      'Chrome': ['chrome', 'browse', 'search google'],
+      'Chrome': allowGenericBrowserShortcut
+          ? ['chrome', 'browse', 'search google']
+          : ['open chrome', 'launch chrome'],
       'Gmail': ['gmail'],
       'Maps': ['google maps', 'navigate to', 'directions to'],
       'Calculator': ['calculator', 'calculate'],
@@ -2573,6 +2662,7 @@ $prompt''';
     _hasAccessibility = isRunning;
 
     await SnapshotSettingsService().init();
+    await McpServerService().init();
     final visual = _RunVisualTracker(
       runId: 'routine_${DateTime.now().microsecondsSinceEpoch}',
       captureMode: SnapshotSettingsService().captureMode,
@@ -2663,9 +2753,14 @@ $prompt''';
       (p) => p.id == routine.personaId,
       orElse: () => PersonaService().getActivePersona(),
     );
-    final personaModifier = persona.systemPromptModifier.trim().isNotEmpty
-        ? '\nPERSONA INSTRUCTIONS (${persona.name}):\n${persona.systemPromptModifier.trim()}\n'
-        : '';
+    final hasEligibleMcp = _toolRegistry.hasEligibleMcpCapabilities(
+      persona: persona,
+      origin: _effectiveOriginContext,
+    );
+    final personaModifier = _buildPersonaPromptModifier(
+      persona,
+      hasEligibleMcp: hasEligibleMcp,
+    );
 
     _report('Starting autonomous routine: "${routine.name}"...');
     executionTrace.add({
@@ -3071,7 +3166,7 @@ SUCCESS CRITERIA: $effectiveCriteria
 $triggerContextBlock$personaModifier$memoryBlock$recipeDirective$ledgerContext$historyBlock
 CURRENT SCREEN TEXT DUMP:
 $screenContent$prevResultStr$failureHint
-Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the single next action to make progress toward the success criteria?
+${hasEligibleMcp ? 'Step ${step + 1}/$maxSteps. First check if an MCP EXTERNAL TOOL (`mcp__*`) or NATIVE TOOL handles progress toward the success criteria directly before using Chrome or UI taps; otherwise inspect the screen dump and coordinates. What is the single next action?' : 'Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the single next action to make progress toward the success criteria?'}
 ''';
 
       final scrubbedPrompt = _redactSensitiveText(prompt, sensitiveValues);
@@ -3118,7 +3213,7 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
         final aiFuture = AiService.runWithCancellationCheck(
           () => _cancelled,
           () => _aiService.sendTaskMessage(
-            _buildTaskSystemPrompt(),
+            _buildTaskSystemPrompt(persona: persona),
             prompt,
             temperatureOverride: persona.temperatureOverride,
           ),
@@ -3145,7 +3240,7 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
         totalTokens += stepTokens;
         await _logExecutionDiagnostic(
           'ROUTINE_RAW_RESPONSE_STEP_${step + 1}',
-          '(${elapsedMs}ms)\n$response',
+          '(${elapsedMs}ms)\n${_redactSensitiveText(response, sensitiveValues)}',
         );
       } catch (e) {
         llmStopwatch.stop();
@@ -3211,7 +3306,7 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
             AiService.runWithCancellationCheck(
               () => _cancelled,
               () => _aiService.sendTaskMessage(
-                _buildTaskSystemPrompt(),
+                _buildTaskSystemPrompt(persona: persona),
                 prompt,
                 temperatureOverride: persona.temperatureOverride,
               ),
@@ -3539,6 +3634,7 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
           action,
           params,
           taskTitle: routine.name,
+          persona: persona,
           runStopwatch: activeRunStopwatch,
         );
         if (_cancelled) {
@@ -3608,9 +3704,14 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
               )) {
             recipeStepIndex++;
           }
-          if (isComplete) {
+          final mustInterpretInNextStep =
+              AgentToolRegistry.requiresResultInterpretation(action) &&
+              step + 1 < maxSteps;
+          if (isComplete && !mustInterpretInNextStep) {
             final safeFinal = _redactSensitiveText(
-              finalResponse.isNotEmpty ? finalResponse : toolResult.message,
+              finalResponse.isNotEmpty
+                  ? finalResponse
+                  : AiService.formatRawToolFallback(toolResult.message),
               sensitiveValues,
             );
             await logTerminalHistory('Success', step + 1);
@@ -4152,39 +4253,57 @@ Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the s
     String action,
     Map<String, dynamic> params, {
     required String taskTitle,
+    AgentPersona? persona,
     Stopwatch? runStopwatch,
   }) async {
-    final res = await _toolRegistry.executeTool(
-      action,
-      params,
-      originContext: _effectiveOriginContext,
-      latestCapturePath: _latestCapturePath,
-      confirmAction: (question) async {
-        final askOutcome = await _handleAskHumanAction(
-          params: {
-            'question': question,
-            'input_type': 'confirm',
-            'include_screenshot': false,
-          },
-          reasoning: 'Safety confirmation required for $action',
-          taskTitle: taskTitle,
-          runStopwatch: runStopwatch,
-        );
-        return askOutcome.success &&
-            !askOutcome.cancelled &&
-            askOutcome.response.approved != false;
-      },
-      onDeliverMedia: onDeliverMedia,
-    );
+    final mcpCancelToken = McpCancelToken();
+    if (_cancelled) {
+      mcpCancelToken.cancel('Task cancelled');
+    }
+    _activeMcpCancelToken = mcpCancelToken;
+    late final AgentToolResult res;
+    try {
+      res = await _toolRegistry.executeTool(
+        action,
+        params,
+        originContext: _effectiveOriginContext,
+        persona: persona,
+        allowInteractiveHitl: onHumanInputRequired != null,
+        cancelToken: mcpCancelToken,
+        latestCapturePath: _latestCapturePath,
+        confirmAction: (question) async {
+          final askOutcome = await _handleAskHumanAction(
+            params: {
+              'question': question,
+              'input_type': 'confirm',
+              'include_screenshot': false,
+            },
+            reasoning: 'Safety confirmation required for $action',
+            taskTitle: taskTitle,
+            runStopwatch: runStopwatch,
+          );
+          return askOutcome.success &&
+              !askOutcome.cancelled &&
+              askOutcome.response.approved != false;
+        },
+        onDeliverMedia: onDeliverMedia,
+      );
+    } finally {
+      if (identical(_activeMcpCancelToken, mcpCancelToken)) {
+        _activeMcpCancelToken = null;
+      }
+    }
     if (res.isDynamic) {
       _usedDynamicTools = true;
     }
-    if (res.attachment != null) {
-      final att = res.attachment!;
-      if (att.path.isNotEmpty) {
-        _latestCapturePath = att.path;
+    final allAtts = res.allAttachments;
+    if (allAtts.isNotEmpty) {
+      for (final att in allAtts) {
+        if (att.path.isNotEmpty) {
+          _latestCapturePath = att.path;
+        }
+        _recordTaskAttachment(att);
       }
-      _recordTaskAttachment(att);
     } else if (res.data['path'] != null &&
         res.data['path'].toString().trim().isNotEmpty) {
       _latestCapturePath = res.data['path'].toString().trim();
