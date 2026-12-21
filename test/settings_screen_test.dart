@@ -1,6 +1,9 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:private_agent/models/agent_persona.dart';
@@ -98,13 +101,13 @@ void main() {
         .setMockMethodCallHandler(permissionsChannel, null);
   });
 
-  Widget buildTestSettingsScreen() {
-    final aiService = AiService();
+  Widget buildTestSettingsScreen({AiService? aiService}) {
+    final effectiveAi = aiService ?? AiService();
     final actionHandler = ActionHandler();
-    final telegramService = TelegramService(actionHandler, aiService);
+    final telegramService = TelegramService(actionHandler, effectiveAi);
     return MaterialApp(
       home: SettingsScreen(
-        aiService: aiService,
+        aiService: effectiveAi,
         shizukuService: actionHandler.shizuku,
         screenAutomationService: actionHandler.screenAutomation,
         telegramService: telegramService,
@@ -356,6 +359,121 @@ void main() {
         await tester.tap(find.text('Clear'));
         await tester.pumpAndSettle();
         expect(find.text('Visual step snapshots cleared.'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'OpenRouter preset, Max Output Tokens label, and blank-key Fetch flow work without ListView in Settings body',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({
+          'api_key': '',
+          'api_base_url': 'https://api.deepseek.com',
+          'api_model': 'deepseek-chat',
+        });
+
+        late Uri capturedUri;
+        late Map<String, String> capturedHeaders;
+        final aiService = AiService(
+          httpClientFactory: () => MockClient((request) async {
+            capturedUri = request.url;
+            capturedHeaders = request.headers;
+            return http.Response(
+              jsonEncode({
+                'data': [
+                  {
+                    'id': 'openrouter/auto',
+                    'name': 'Auto Router',
+                    'context_length': 2000000,
+                    'pricing': {'prompt': '-1', 'completion': '-1'},
+                    'supported_parameters': ['tools'],
+                  },
+                  {
+                    'id': 'openrouter/free',
+                    'name': 'Free Router',
+                    'context_length': 200000,
+                    'pricing': {'prompt': '0', 'completion': '0'},
+                    'supported_parameters': ['tools'],
+                  },
+                  {
+                    'id': 'anthropic/claude-sonnet-4',
+                    'name': 'Claude Sonnet 4',
+                    'context_length': 200000,
+                    'pricing': {'prompt': '0.000003', 'completion': '0.000015'},
+                    'supported_parameters': ['reasoning'],
+                  },
+                  {
+                    'id': 'deepseek/deepseek-r1:free',
+                    'name': 'DeepSeek R1 Free',
+                    'context_length': 163840,
+                    'pricing': {'prompt': '0', 'completion': '0'},
+                    'supported_parameters': ['reasoning'],
+                  },
+                ],
+              }),
+              200,
+            );
+          }),
+        );
+
+        await tester.pumpWidget(buildTestSettingsScreen(aiService: aiService));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(ListView), findsNothing);
+        expect(find.text('Max Output Tokens'), findsOneWidget);
+
+        final openRouterChip = find.widgetWithText(ActionChip, 'OpenRouter');
+        await tester.ensureVisible(openRouterChip);
+        await tester.tap(openRouterChip);
+        await tester.pumpAndSettle();
+
+        expect(
+          find.textContaining('OpenRouter completions require an API key.'),
+          findsOneWidget,
+        );
+        expect(find.text('openrouter/free'), findsWidgets);
+
+        final fetchButton = find.widgetWithText(ElevatedButton, 'Fetch');
+        await tester.ensureVisible(fetchButton);
+        await tester.tap(fetchButton);
+        await tester.pumpAndSettle();
+
+        expect(
+          capturedUri.toString(),
+          'https://openrouter.ai/api/v1/models',
+        );
+        expect(capturedHeaders.containsKey('Authorization'), isFalse);
+
+        expect(find.text('Select a Model'), findsOneWidget);
+        expect(find.text('Auto Router'), findsOneWidget);
+        expect(find.text('Free Router'), findsOneWidget);
+        expect(find.text('Claude Sonnet 4'), findsOneWidget);
+        expect(find.text('DeepSeek R1 Free'), findsOneWidget);
+
+        await tester.tap(find.widgetWithText(FilterChip, 'Free'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Free Router'), findsOneWidget);
+        expect(find.text('DeepSeek R1 Free'), findsOneWidget);
+        expect(find.text('Auto Router'), findsNothing);
+        expect(find.text('Claude Sonnet 4'), findsNothing);
+
+        final searchField = find.byWidgetPredicate(
+          (w) =>
+              w is TextField &&
+              w.decoration?.hintText == 'Search model name or ID...',
+        );
+        await tester.enterText(searchField, 'deepseek');
+        await tester.pumpAndSettle();
+
+        expect(find.text('DeepSeek R1 Free'), findsOneWidget);
+        expect(find.text('Free Router'), findsNothing);
+
+        await tester.tap(find.text('DeepSeek R1 Free'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Select a Model'), findsNothing);
+        expect(find.byType(ListView), findsNothing);
+        expect(find.text('deepseek/deepseek-r1:free'), findsWidgets);
       },
     );
   });
