@@ -7,9 +7,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/agent_action.dart';
 import '../models/agent_persona.dart';
 import '../models/agent_tool.dart';
+import '../models/ai_model_info.dart';
 import 'agent_tool_registry.dart';
 import 'mcp_auth_provider.dart';
 import 'mcp_client_service.dart';
+import 'model_catalog_service.dart';
 
 class AiResponse {
   final String content;
@@ -18,35 +20,114 @@ class AiResponse {
   AiResponse(this.content, this.totalTokens, {this.finishReason});
 }
 
+class _NonRetryableApiException implements Exception {
+  final String message;
+  const _NonRetryableApiException(this.message);
+  @override
+  String toString() => message;
+}
+
+class _ThinkStreamFilter {
+  static const String _openTag = '<think>';
+  static const String _closeTag = '</think>';
+
+  bool _inThink = false;
+  String _pending = '';
+
+  String push(String chunk) {
+    if (chunk.isEmpty) return '';
+    _pending += chunk;
+    final out = StringBuffer();
+
+    while (_pending.isNotEmpty) {
+      final lower = _pending.toLowerCase();
+      if (!_inThink) {
+        final openIdx = lower.indexOf(_openTag);
+        if (openIdx != -1) {
+          if (openIdx > 0) {
+            out.write(_pending.substring(0, openIdx));
+          }
+          _pending = _pending.substring(openIdx + _openTag.length);
+          _inThink = true;
+          continue;
+        }
+        final keepPrefix = _trailingTagPrefixLength(lower, _openTag);
+        final emitEnd = _pending.length - keepPrefix;
+        if (emitEnd > 0) {
+          out.write(_pending.substring(0, emitEnd));
+        }
+        _pending = _pending.substring(emitEnd);
+        break;
+      } else {
+        final closeIdx = lower.indexOf(_closeTag);
+        if (closeIdx != -1) {
+          _pending = _pending.substring(closeIdx + _closeTag.length);
+          _inThink = false;
+          continue;
+        }
+        final keepPrefix = _trailingTagPrefixLength(lower, _closeTag);
+        _pending = keepPrefix > 0
+            ? _pending.substring(_pending.length - keepPrefix)
+            : '';
+        break;
+      }
+    }
+    return out.toString();
+  }
+
+  String flush() {
+    if (_inThink || _pending.isEmpty) {
+      _pending = '';
+      return '';
+    }
+    final rest = _pending;
+    _pending = '';
+    return rest;
+  }
+
+  static int _trailingTagPrefixLength(String lowerText, String tag) {
+    final maxLen =
+        lowerText.length < tag.length - 1 ? lowerText.length : tag.length - 1;
+    for (var len = maxLen; len >= 1; len--) {
+      if (lowerText.endsWith(tag.substring(0, len))) {
+        return len;
+      }
+    }
+    return 0;
+  }
+}
+
 class AiService {
-  static const String _defaultBaseUrl = 'https://api.deepseek.com';
-  static const String _defaultModel = 'deepseek-chat';
-  static const String nvidiaBaseUrl = 'https://integrate.api.nvidia.com/v1';
-  static const String nvidiaDefaultModel = 'z-ai/glm-5.2';
+  static const String _defaultBaseUrl = AiProviderPreset.defaultBaseUrl;
+  static const String _defaultModel = AiProviderPreset.defaultModelId;
+  static const String openRouterBaseUrl = AiProviderPreset.openRouterBaseUrl;
+  static const String openRouterDefaultModel =
+      AiProviderPreset.openRouterDefaultModel;
+  static const String nvidiaBaseUrl = AiProviderPreset.nvidiaBaseUrl;
+  static const String nvidiaDefaultModel = AiProviderPreset.nvidiaDefaultModel;
 
   /// Free, general-purpose chat endpoints verified in NVIDIA's NIM catalog.
   /// The live /models response is intersected with this list so unavailable or
   /// non-chat models never appear in PrivateAgent's NVIDIA model picker.
-  static const List<String> nvidiaFreeChatModels = [
-    'z-ai/glm-5.2',
-    'nvidia/nemotron-3-nano-30b-a3b',
-    'nvidia/nemotron-3-super-120b-a12b',
-    'nvidia/nemotron-3-ultra-550b-a55b',
-    'nvidia/nvidia-nemotron-nano-9b-v2',
-    'openai/gpt-oss-20b',
-    'openai/gpt-oss-120b',
-    'meta/llama-3.3-70b-instruct',
-    'meta/llama-3.2-3b-instruct',
-    'meta/llama-3.1-8b-instruct',
-    'meta/llama-3.1-70b-instruct',
-    'mistralai/mistral-nemotron',
-    'deepseek-ai/deepseek-v4-flash',
-    'deepseek-ai/deepseek-v4-pro',
-  ];
+  static const List<String> nvidiaFreeChatModels =
+      AiProviderPreset.nvidiaFreeChatModels;
+
+  final http.Client Function() _httpClientFactory;
+  final ModelCatalogService _catalogService;
+
+  AiService({
+    http.Client Function()? httpClientFactory,
+    ModelCatalogService? catalogService,
+  })  : _httpClientFactory = httpClientFactory ?? http.Client.new,
+        _catalogService = catalogService ??
+            ModelCatalogService(httpClientFactory: httpClientFactory);
 
   static bool isNvidiaBaseUrl(String baseUrl) {
-    final uri = Uri.tryParse(baseUrl.trim());
-    return uri?.host.toLowerCase() == 'integrate.api.nvidia.com';
+    return ModelCatalogService.isNvidiaBaseUrl(baseUrl);
+  }
+
+  static bool isOpenRouterBaseUrl(String baseUrl) {
+    return ModelCatalogService.isOpenRouterBaseUrl(baseUrl);
   }
 
   static List<String> filterNvidiaFreeModels(Iterable<String> models) {
@@ -762,11 +843,24 @@ Provide direct, natural, and friendly text responses. You cannot perform device 
 Answer questions, explain concepts, brainstorm, write emails/messages, and chat with the user in plain text or markdown format.
 ''';
 
-  Future<void> init() async {
+  Future<void> init({bool forceReload = false}) async {
     final prefs = await SharedPreferences.getInstance();
+    if (forceReload) {
+      try {
+        await prefs.reload();
+      } catch (_) {}
+    }
     _apiKey = prefs.getString('api_key');
-    _baseUrl = prefs.getString('api_base_url') ?? _defaultBaseUrl;
-    _model = prefs.getString('api_model') ?? _defaultModel;
+    final storedUrl = prefs.getString('api_base_url');
+    if (storedUrl == null) {
+      _baseUrl = _defaultBaseUrl;
+    } else if (storedUrl.trim().isEmpty) {
+      _baseUrl = '';
+    } else {
+      _baseUrl = ModelCatalogService.normalizeBaseUrl(storedUrl);
+    }
+    final storedModel = prefs.getString('api_model');
+    _model = storedModel ?? _defaultModel;
     _maxSteps = prefs.getInt('api_max_steps') ?? 15;
     _disableMaxSteps = prefs.getBool('api_disable_max_steps') ?? false;
     _temperature = prefs.getDouble('api_temperature') ?? 1.0;
@@ -780,26 +874,41 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     required String apiKey,
     String? baseUrl,
     String? model,
+    bool allowEmptyBaseUrl = false,
+    bool allowEmptyModel = false,
   }) async {
     final prefs = await SharedPreferences.getInstance();
 
     // Clean up the API key in case the user pasted "Bearer sk-..."
-    String cleanApiKey = apiKey.trim();
-    if (cleanApiKey.toLowerCase().startsWith('bearer ')) {
-      cleanApiKey = cleanApiKey.substring(7).trim();
-    }
+    final cleanApiKey = ModelCatalogService.normalizeApiKey(apiKey);
 
     _apiKey = cleanApiKey;
     await prefs.setString('api_key', cleanApiKey);
 
-    if (baseUrl != null && baseUrl.isNotEmpty) {
-      _baseUrl = baseUrl;
-      await prefs.setString('api_base_url', baseUrl);
+    if (baseUrl != null) {
+      final normalizedUrl = ModelCatalogService.normalizeBaseUrl(baseUrl);
+      if (normalizedUrl.isNotEmpty || allowEmptyBaseUrl) {
+        _baseUrl = normalizedUrl;
+        await prefs.setString('api_base_url', normalizedUrl);
+      }
     }
-    if (model != null && model.isNotEmpty) {
-      _model = model;
-      await prefs.setString('api_model', model);
+    if (model != null) {
+      final trimmedModel = model.trim();
+      if (trimmedModel.isNotEmpty || allowEmptyModel) {
+        _model = trimmedModel;
+        await prefs.setString('api_model', trimmedModel);
+      }
     }
+  }
+
+  Future<void> clearConfiguration() async {
+    await saveSettings(
+      apiKey: '',
+      baseUrl: '',
+      model: '',
+      allowEmptyBaseUrl: true,
+      allowEmptyModel: true,
+    );
   }
 
   Future<void> saveMaxSteps(int steps) async {
@@ -856,15 +965,19 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
   bool get enableVerbosePromptTrace => _enableVerbosePromptTrace;
 
   int get _effectiveMaxTokens {
-    // GLM is a reasoning model. With the app's 1,024-token default it can
-    // consume the whole budget reasoning and finish without visible content.
-    if (isNvidiaBaseUrl(_baseUrl) &&
-        _model == nvidiaDefaultModel &&
-        _maxTokens < 4096) {
+    // Reasoning models consume output tokens on chain-of-thought. With the
+    // app's 1,024-token default they can exhaust the budget before answering.
+    final isReasoningTarget = _model == nvidiaDefaultModel ||
+        _model == openRouterDefaultModel ||
+        ModelCatalogService.inferReasoningFromId(_model);
+    if (isReasoningTarget && _maxTokens < 4096) {
       return 4096;
     }
     return _maxTokens;
   }
+
+  @visibleForTesting
+  int get effectiveMaxTokensForTest => _effectiveMaxTokens;
 
   int _resolveMaxTokens(int? minMaxTokens) {
     final base = _effectiveMaxTokens;
@@ -928,12 +1041,26 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
   }
 
   String _resolveCompletionsUrl() {
-    if (_baseUrl.endsWith('/chat/completions')) {
-      return _baseUrl;
+    final normalized = ModelCatalogService.normalizeBaseUrl(_baseUrl);
+    if (normalized.isEmpty) {
+      throw Exception('API Base URL is not configured. Please go to Settings.');
     }
-    return _baseUrl.endsWith('/')
-        ? '${_baseUrl}chat/completions'
-        : '$_baseUrl/chat/completions';
+    return '$normalized/chat/completions';
+  }
+
+  String _scrubSecret(String text) {
+    final key = _apiKey?.trim() ?? '';
+    return McpSecretRedactor.scrubText(
+      text,
+      extraSecrets: [if (key.isNotEmpty) key],
+    );
+  }
+
+  String _extractAndScrubHttpError(String rawBody) {
+    final extracted = ModelCatalogService.extractApiErrorMessage(rawBody);
+    final scrubbed = _scrubSecret(extracted);
+    if (scrubbed.length <= 400) return scrubbed;
+    return '${scrubbed.substring(0, 397)}...';
   }
 
   void clearHistory() {
@@ -966,10 +1093,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
 
     final activeHistory = historyOverride ?? _conversationHistory;
     activeHistory.add({'role': 'user', 'content': message});
-
-    if (activeHistory.length > 20) {
-      activeHistory.removeRange(0, activeHistory.length - 20);
-    }
+    var addedUserTurn = true;
 
     try {
       final basePrompt = isAgentMode ? _systemPrompt : _chatSystemPrompt;
@@ -981,9 +1105,12 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         memoryContext: memoryContext,
         ecosystemContext: ecosystemContext,
       );
+      final historyWindow = activeHistory.length > 20
+          ? activeHistory.sublist(activeHistory.length - 20)
+          : activeHistory;
       final messages = [
         if (_useSystemPrompt) {'role': 'system', 'content': systemPrompt},
-        ...activeHistory,
+        ...historyWindow,
       ];
 
       final requestUrl = _resolveCompletionsUrl();
@@ -995,14 +1122,14 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
       });
 
       developer.log(
-        'API Request: $requestUrl\n${McpSecretRedactor.scrubText(requestBody)}',
+        'API Request: $requestUrl\n${_scrubSecret(requestBody)}',
         name: 'AiService',
       );
 
       http.Response? response;
       const int maxAttempts = 3;
       for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-        final client = http.Client();
+        final client = _httpClientFactory();
         try {
           response = await client
               .post(
@@ -1029,37 +1156,27 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         throw Exception('No response received from AI API.');
       }
 
+      final responseBody = utf8.decode(response.bodyBytes, allowMalformed: true);
       developer.log(
-        'API Response [${response.statusCode}]: ${McpSecretRedactor.scrubText(response.body)}',
+        'API Response [${response.statusCode}]: ${_scrubSecret(responseBody)}',
         name: 'AiService',
       );
 
       if (response.statusCode != 200) {
-        String errorMessage = response.body;
-        try {
-          final decoded = jsonDecode(response.body);
-          if (decoded is Map<String, dynamic>) {
-            if (decoded['error'] is Map<String, dynamic>) {
-              errorMessage =
-                  decoded['error']['message']?.toString() ?? response.body;
-            } else if (decoded['error'] is String) {
-              errorMessage = decoded['error'];
-            }
-          }
-        } catch (_) {}
+        final errorMessage = _extractAndScrubHttpError(responseBody);
         throw Exception('API error (${response.statusCode}): $errorMessage');
       }
 
-      final data = jsonDecode(response.body);
+      final data = jsonDecode(responseBody);
       if (data is! Map<String, dynamic> || !data.containsKey('choices')) {
         throw Exception('Unexpected API response format: $data');
       }
 
       final choices = data['choices'] as List;
-      final message =
+      final responseMsg =
           choices.isNotEmpty && choices[0] is Map ? (choices[0] as Map)['message'] : null;
       String assistantMessage =
-          message is Map ? (message['content']?.toString() ?? '') : '';
+          responseMsg is Map ? (responseMsg['content']?.toString() ?? '') : '';
 
       assistantMessage = assistantMessage
           .replaceAll(RegExp(r'<think>.*?</think>', dotAll: true), '')
@@ -1075,14 +1192,24 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         'role': 'assistant',
         'content': assistantMessage,
       });
+      addedUserTurn = false;
       if (activeHistory.length > 20) {
         activeHistory.removeRange(0, activeHistory.length - 20);
       }
 
       return assistantMessage;
     } catch (e) {
-      if (e is Exception) rethrow;
-      throw Exception('Network error: $e');
+      if (addedUserTurn &&
+          activeHistory.isNotEmpty &&
+          activeHistory.last['role'] == 'user') {
+        activeHistory.removeLast();
+      }
+      if (e is Exception) {
+        throw Exception(_scrubSecret(
+          e.toString().replaceFirst(RegExp(r'^Exception:\s*'), ''),
+        ));
+      }
+      throw Exception('Network error: ${_scrubSecret(e.toString())}');
     }
   }
 
@@ -1102,11 +1229,9 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     }
 
     _conversationHistory.add({'role': 'user', 'content': message});
+    var addedUserTurn = true;
 
-    if (_conversationHistory.length > 20) {
-      _conversationHistory.removeRange(0, _conversationHistory.length - 20);
-    }
-
+    final client = _httpClientFactory();
     try {
       final basePrompt = isAgentMode ? _systemPrompt : _chatSystemPrompt;
       final systemPrompt = _composeSystemPrompt(
@@ -1117,13 +1242,21 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         memoryContext: memoryContext,
         ecosystemContext: ecosystemContext,
       );
+      final historyWindow = _conversationHistory.length > 20
+          ? _conversationHistory.sublist(_conversationHistory.length - 20)
+          : _conversationHistory;
       final messages = [
         if (_useSystemPrompt) {'role': 'system', 'content': systemPrompt},
-        ..._conversationHistory,
+        ...historyWindow,
       ];
 
       final requestUrl = _resolveCompletionsUrl();
-      final client = http.Client();
+      final effectiveTokens = _effectiveMaxTokens;
+      developer.log(
+        'Stream AI Request [url=$requestUrl, model=$_model, maxTokens=$effectiveTokens, clamped=${effectiveTokens != _maxTokens}]',
+        name: 'AiService',
+      );
+
       final request = http.Request('POST', Uri.parse(requestUrl));
       request.headers.addAll({
         'Content-Type': 'application/json',
@@ -1136,7 +1269,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         'model': _model,
         'messages': messages,
         'temperature': temperatureOverride ?? _temperature,
-        'max_tokens': _effectiveMaxTokens,
+        'max_tokens': effectiveTokens,
         'stream': true,
       });
 
@@ -1146,81 +1279,109 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
 
       if (response.statusCode != 200) {
         final body = await response.stream.bytesToString();
-        String errorMessage = body;
-        try {
-          final decoded = jsonDecode(body);
-          if (decoded is Map<String, dynamic>) {
-            if (decoded['error'] is Map<String, dynamic>) {
-              errorMessage = decoded['error']['message']?.toString() ?? body;
-            } else if (decoded['error'] is String) {
-              errorMessage = decoded['error'];
-            }
-          }
-        } catch (_) {}
-        client.close();
+        final errorMessage = _extractAndScrubHttpError(body);
         throw Exception('API error (${response.statusCode}): $errorMessage');
       }
 
-      final accumulatedContent = StringBuffer();
-      bool inThinkBlock = false;
+      final visibleContent = StringBuffer();
+      final thinkFilter = _ThinkStreamFilter();
+      String? lastFinishReason;
+      var reasoningChunks = 0;
 
       await for (final evt in parseSseByteStream(response.stream)) {
         final dataStr = evt.data.trim();
         if (dataStr.isEmpty) continue;
         if (dataStr == '[DONE]') break;
-        try {
-          final json = jsonDecode(dataStr);
-          if (json is Map && json['choices'] is List) {
-            final choices = json['choices'] as List;
-            if (choices.isNotEmpty) {
-              final choice = choices[0];
-              if (choice is! Map) continue;
-              final rawDelta = choice['delta'];
-              final delta = rawDelta is Map ? rawDelta : const {};
-              final rawContent = delta['content'];
-              if (rawContent is String && rawContent.isNotEmpty) {
-                final content = rawContent;
-                accumulatedContent.write(content);
 
-                if (content.contains('<think>')) {
-                  inThinkBlock = true;
-                  final parts = content.split('<think>');
-                  if (parts[0].isNotEmpty) {
-                    yield parts[0];
-                  }
-                } else if (content.contains('</think>')) {
-                  inThinkBlock = false;
-                  final parts = content.split('</think>');
-                  if (parts.length > 1 && parts[1].isNotEmpty) {
-                    yield parts[1];
-                  }
-                } else if (!inThinkBlock) {
-                  yield content;
-                }
-              }
-              if (choice['finish_reason'] != null) break;
-            }
+        final dynamic json;
+        try {
+          json = jsonDecode(dataStr);
+        } on FormatException {
+          continue;
+        }
+
+        if (json is! Map) continue;
+        if (json['error'] != null) {
+          final errText = _extractAndScrubHttpError(dataStr);
+          throw Exception('API error: $errText');
+        }
+
+        if (json['choices'] is! List) continue;
+        final choices = json['choices'] as List;
+        if (choices.isEmpty || choices[0] is! Map) continue;
+
+        final choice = choices[0] as Map;
+        final rawDelta = choice['delta'];
+        final delta = rawDelta is Map ? rawDelta : const {};
+
+        if (delta['reasoning'] != null || delta['reasoning_content'] != null) {
+          reasoningChunks++;
+        }
+
+        final rawContent = delta['content'];
+        if (rawContent is String && rawContent.isNotEmpty) {
+          final visibleChunk = thinkFilter.push(rawContent);
+          if (visibleChunk.isNotEmpty) {
+            visibleContent.write(visibleChunk);
+            yield visibleChunk;
           }
-        } catch (_) {}
+        }
+
+        final finishReason = choice['finish_reason']?.toString();
+        if (finishReason != null && finishReason.isNotEmpty) {
+          lastFinishReason = finishReason;
+          break;
+        }
       }
 
-      client.close();
+      final trailing = thinkFilter.flush();
+      if (trailing.isNotEmpty) {
+        visibleContent.write(trailing);
+        yield trailing;
+      }
 
-      String finalResponse = accumulatedContent.toString().trim();
-      finalResponse = finalResponse
-          .replaceAll(RegExp(r'<think>.*?</think>', dotAll: true), '')
-          .trim();
+      final finalResponse = visibleContent.toString().trim();
+      developer.log(
+        'Stream AI Done [model=$_model, finish=${lastFinishReason ?? 'unknown'}, '
+        'reasoningChunks=$reasoningChunks, outputChars=${finalResponse.length}]',
+        name: 'AiService',
+      );
 
       if (finalResponse.isEmpty) {
+        if (lastFinishReason == 'length') {
+          throw Exception(
+            'The model exhausted its Max Output Tokens before producing a visible answer. '
+            'Increase Max Output Tokens in Settings or try another model.',
+          );
+        }
         throw Exception(
-          'The model finished without a visible answer. Increase Max Tokens '
-          'or try another NVIDIA model.',
+          'The model finished without a visible answer. Retry or try another model.',
         );
       }
       _conversationHistory.add({'role': 'assistant', 'content': finalResponse});
+      addedUserTurn = false;
+      if (_conversationHistory.length > 20) {
+        _conversationHistory.removeRange(0, _conversationHistory.length - 20);
+      }
     } catch (e) {
-      if (e is Exception) rethrow;
-      throw Exception('Network error: $e');
+      if (addedUserTurn &&
+          _conversationHistory.isNotEmpty &&
+          _conversationHistory.last['role'] == 'user') {
+        _conversationHistory.removeLast();
+      }
+      if (e is Exception) {
+        throw Exception(_scrubSecret(
+          e.toString().replaceFirst(RegExp(r'^Exception:\s*'), ''),
+        ));
+      }
+      throw Exception('Network error: ${_scrubSecret(e.toString())}');
+    } finally {
+      if (addedUserTurn &&
+          _conversationHistory.isNotEmpty &&
+          _conversationHistory.last['role'] == 'user') {
+        _conversationHistory.removeLast();
+      }
+      client.close();
     }
   }
 
@@ -1272,7 +1433,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
             name: 'AiService',
           );
         }
-        final client = http.Client();
+        final client = _httpClientFactory();
         http.Response response;
         try {
           response = await client
@@ -1296,22 +1457,21 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
           client.close();
         }
 
+        final responseBody = utf8.decode(response.bodyBytes, allowMalformed: true);
         if (response.statusCode != 200) {
-          String errorMessage = response.body;
-          try {
-            final decoded = jsonDecode(response.body);
-            if (decoded is Map<String, dynamic>) {
-              if (decoded['error'] is Map<String, dynamic>) {
-                errorMessage = decoded['error']['message'] ?? response.body;
-              } else if (decoded['error'] is String) {
-                errorMessage = decoded['error'];
-              }
-            }
-          } catch (_) {}
-          throw Exception('API error (${response.statusCode}): $errorMessage');
+          final errorMessage = _extractAndScrubHttpError(responseBody);
+          final formatted = 'API error (${response.statusCode}): $errorMessage';
+          final isNonRetryable = response.statusCode >= 400 &&
+              response.statusCode < 500 &&
+              response.statusCode != 408 &&
+              response.statusCode != 429;
+          if (isNonRetryable) {
+            throw _NonRetryableApiException(formatted);
+          }
+          throw Exception(formatted);
         }
 
-        final data = jsonDecode(response.body);
+        final data = jsonDecode(responseBody);
         if (data is! Map<String, dynamic> || !data.containsKey('choices')) {
           throw Exception('Unexpected API response format: $data');
         }
@@ -1331,7 +1491,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         if (content.trim().isEmpty) {
           throw Exception(
             finishReason == 'length'
-                ? 'API exhausted its token limit during reasoning before answering. Try again or increase Max Tokens in Settings.'
+                ? 'API exhausted its token limit during reasoning before answering. Try again or increase Max Output Tokens in Settings.'
                 : 'API returned an empty response. This may be due to strict rate limits or safety filters.',
           );
         }
@@ -1352,13 +1512,20 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         if (isCancelled?.call() == true) {
           rethrow;
         }
+        if (e is _NonRetryableApiException) {
+          throw Exception(e.message);
+        }
         if (currentTry > maxRetries) {
-          if (e is Exception) rethrow;
-          throw Exception('Network error after $maxRetries retries: $e');
+          if (e is Exception) {
+            throw Exception(_scrubSecret(
+              e.toString().replaceFirst(RegExp(r'^Exception:\s*'), ''),
+            ));
+          }
+          throw Exception('Network error after $maxRetries retries: ${_scrubSecret(e.toString())}');
         }
         int delaySeconds = 3 * currentTry;
         developer.log(
-          'API call failed ($e), retrying $currentTry/$maxRetries in $delaySeconds seconds...',
+          'API call failed (${_scrubSecret(e.toString())}), retrying $currentTry/$maxRetries in $delaySeconds seconds...',
           name: 'PrivateAgent',
         );
         for (int s = 0; s < delaySeconds * 4; s++) {
@@ -1582,43 +1749,29 @@ $boundedOutput
     return null;
   }
 
-  /// Fetches available models from the provider's /models endpoint
+  /// Fetches and projects model catalog metadata from [baseUrl].
+  Future<ModelCatalogResult> fetchModelCatalog(
+    String baseUrl,
+    String apiKey,
+  ) {
+    return _catalogService.fetchCatalog(baseUrl: baseUrl, apiKey: apiKey);
+  }
+
+  /// Fetches available model IDs from the provider's /models endpoint.
   Future<List<String>> fetchAvailableModels(
     String baseUrl,
     String apiKey,
   ) async {
     try {
-      String cleanBaseUrl = baseUrl;
-      if (cleanBaseUrl.endsWith('/chat/completions')) {
-        cleanBaseUrl = cleanBaseUrl.replaceAll('/chat/completions', '');
-      }
-
-      final response = await http.get(
-        Uri.parse('$cleanBaseUrl/models'),
-        headers: {'Authorization': 'Bearer $apiKey'},
-      );
-
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        List<String> models;
-        if (data is Map && data.containsKey('data')) {
-          final modelsList = data['data'] as List;
-          models = modelsList.map((m) => m['id'].toString()).toList();
-        } else if (data is List) {
-          models = data.map((m) => m['id'].toString()).toList();
-        } else {
-          return [];
-        }
-
-        if (isNvidiaBaseUrl(cleanBaseUrl)) {
-          return filterNvidiaFreeModels(models);
-        }
-        models.sort();
-        return models;
-      }
-      return [];
+      final catalog = await fetchModelCatalog(baseUrl, apiKey);
+      return catalog.modelIds;
     } catch (e) {
-      print('Error fetching models: $e');
+      final cleanKey = ModelCatalogService.normalizeApiKey(apiKey);
+      final scrubbed = McpSecretRedactor.scrubText(
+        e.toString(),
+        extraSecrets: [if (cleanKey.isNotEmpty) cleanKey],
+      );
+      developer.log('Error fetching models: $scrubbed', name: 'AiService');
       return [];
     }
   }
