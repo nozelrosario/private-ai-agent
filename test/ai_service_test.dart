@@ -503,7 +503,12 @@ Line two with \\d+ digits",
 
       var cancelled = false;
       final retryClient = _RecordingHttpClient((_, __) async {
-        cancelled = true;
+        // Flip cancellation after the 429 enters the retry wait loop rather than
+        // before catch(e), so this proves 429 is treated as retryable.
+        Future<void>.delayed(
+          const Duration(milliseconds: 120),
+          () => cancelled = true,
+        );
         return _jsonResponse(
           {'error': {'message': 'Too many requests'}},
           statusCode: 429,
