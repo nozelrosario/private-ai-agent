@@ -229,6 +229,7 @@ class _OverlayAppState extends State<OverlayApp> {
     _taskController.clear(); // Clear immediately for responsive UX feedback
 
     await _servicesReady;
+    await _aiService.init(forceReload: true);
     await HitlSettingsService().init(forceReload: true);
     await SnapshotSettingsService().init(forceReload: true);
     await McpServerService().init(forceReload: true);

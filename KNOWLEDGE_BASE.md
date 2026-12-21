@@ -131,25 +131,28 @@ private-ai-agent/
 │   ├── ISSUE_37_VISUAL_SNAPSHOTS_AND_GOLDEN_SUITE_PLAN.md # Issue #37 architecture & implementation plan
 │   ├── ISSUE_37_REVIEW_NOTES.md             # Issue #37 EGM review notes & rejected alternatives
 │   ├── ISSUE_38_MCP_CLIENT_PLAN.md          # Issue #38 MCP client architecture & implementation plan
-│   └── ISSUE_38_REVIEW_NOTES.md             # Issue #38 EGM review notes & design rationale
+│   ├── ISSUE_38_REVIEW_NOTES.md             # Issue #38 EGM review notes & design rationale
+│   ├── ISSUE_43_OPENROUTER_MODELS_LOOKUP_PLAN.md # Issue #43 OpenRouter & live model lookup plan
+│   └── ISSUE_43_REVIEW_NOTES.md             # Issue #43 EGM review notes & design rationale
 ├── lib/
 │   ├── main.dart                            # App & overlay entrypoints, theme & AgentRuntimeService boot
 │   ├── overlay_main.dart                    # Floating overlay isolate UI & task runner
 │   ├── config/
 │   │   ├── feature_flags.dart               # Compile-time toggles (floatingOverlayEnabled)
 │   │   └── flavor_config.dart               # Runtime stable/beta package & label resolution
-│   ├── models/                              # 14 data models (Actions, Tools/Origin, Personas, Skills, Golden Tests, HITL, MCP Servers, Memory, Triggers, Bundles)
+│   ├── models/                              # 15 data models (Actions, Tools/Origin, Personas, Skills, Golden Tests, HITL, MCP Servers, AI Models/Presets, Memory, Triggers, Bundles)
 │   ├── screens/                             # 15 UI screens (Home, Onboarding, Settings + SAF/Snapshots, MCP Servers + Inspector, About, Hub, Studios, 4-tab Workbench, History Inspector, etc.)
-│   ├── services/                            # 44 services (AI, AgentToolRegistry, McpClient/Server/Auth, SnapshotSettings/TaskSnapshot, GoldenTest/Evaluation, Prompts, DeviceTools, Queue, HITL, Memory, Telegram, etc.)
+│   ├── services/                            # 45 services (AI, ModelCatalog, AgentToolRegistry, McpClient/Server/Auth, SnapshotSettings/TaskSnapshot, GoldenTest/Evaluation, Prompts, DeviceTools, Queue, HITL, Memory, Telegram, etc.)
 │   ├── utils/
 │   │   └── json_helpers.dart                # Defensive type coercion for LLM/persisted JSON
 │   └── widgets/
 │       ├── ai_composer_sheet.dart           # Conversational LLM Skill/Persona Composer modal
 │       ├── compact_hub_ui.dart              # Responsive compact cards, steppers, pills & action footers
 │       ├── installed_app_picker_dialog.dart # Shared searchable multi-app & manual package selector
-│       └── message_bubble.dart              # Markdown chat bubbles with persona badge & media attachments
+│       ├── message_bubble.dart              # Markdown chat bubbles with persona badge & media attachments
+│       └── model_lookup_sheet.dart          # Searchable live model catalog sheet (Free/Reasoning filters & price/context sort)
 ├── local_plugins/                           # Vendored flutter_overlay_window & agent_native scaffold
-├── test/                                    # 21 unit & widget test suites
+├── test/                                    # 23 unit & widget test suites
 └── pubspec.yaml                             # App version (1.2.0+2034), Dart SDK ^3.10.3 & dependencies
 ```
 

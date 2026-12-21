@@ -443,8 +443,9 @@ You can run PrivateAgent **100% free** using NVIDIA NIM's free catalog, Groq's f
    - **Screen Control (Accessibility):** Enable *PrivateAgent Screen Control* (or *PrivateAgent Beta Screen Control*).
    - **Microphone:** Required for voice commands.
 3. **Configure Your AI Provider (Onboarding or Settings → AI Engine Configuration):**
+   - **OpenRouter (Unified Gateway & Free Tier):** Tap **OpenRouter** (`https://openrouter.ai/api/v1`, defaults to `openrouter/free`). Browse live models immediately with a blank API key via `/models` (or personalized guardrail-filtered `/models/user` when keyed) using the searchable `ModelLookupSheet` with **Free** / **Reasoning** filters and price/context sorting; an OpenRouter API key is only needed when sending completions.
    - **NVIDIA NIM (Free Tier):** Tap the **NVIDIA** quick-select chip (`https://integrate.api.nvidia.com/v1`), paste your free NVIDIA API key from [build.nvidia.com](https://build.nvidia.com/), and choose a verified free chat model via **Fetch** (defaults to `z-ai/glm-5.2`; catalog also supports `openai/gpt-oss-120b`, `deepseek-ai/deepseek-v4-flash`, `meta/llama-3.3-70b-instruct`, `nvidia/nemotron-3-super-120b-a12b`, and more).
-   - **Other Quick-Select Presets:** **DeepSeek** (`https://api.deepseek.com`), **Groq** (`https://api.groq.com/openai/v1`), **Ollama Cloud** (`https://ollama.com/v1`), **Local Server** (`http://192.168.1.X:8080/v1`), or **Custom** (e.g., OpenRouter `https://openrouter.ai/api/v1`).
+   - **Other Quick-Select Presets:** **DeepSeek** (`https://api.deepseek.com`), **Groq** (`https://api.groq.com/openai/v1`), **Ollama Cloud** (`https://ollama.com/v1`), **Ollama** / **Local Server** (`http://192.168.1.X:8080/v1`), or **Custom** OpenAI-compatible gateways.
 4. **(Optional) 24/7 Background, Hardware, Storage (SAF) & Trigger Permissions:**
    - In **Settings → 24/7 Background Service & Power**, enable **24/7 Background Listener**, grant **Battery Optimization Exemption**, and check **Alarms & Reminders** / **Full Screen Intent** (Android 14+).
    - Trigger and native-tool permissions (**Camera**, **Photos & Media**, **Audio Files**, **Location**, **Notification Access**, **Receive SMS**, **Phone State**, **Call Log**, **Contacts**, **Do Not Disturb Policy**) can be granted during Onboarding, in **Settings → App Permissions**, or lazily when configuring triggers.
@@ -479,6 +480,8 @@ Android 13+ blocks Accessibility access for manually installed APKs by default:
   - [Issue #37 EGM Review Decisions & Architectural Notes](docs/ISSUE_37_REVIEW_NOTES.md)
   - [MCP Client Support in AgentToolRegistry (#38)](docs/ISSUE_38_MCP_CLIENT_PLAN.md)
   - [Issue #38 EGM Review Decisions & Architectural Notes](docs/ISSUE_38_REVIEW_NOTES.md)
+  - [OpenRouter Models & Catalog Lookup (#43)](docs/ISSUE_43_OPENROUTER_MODELS_LOOKUP_PLAN.md)
+  - [Issue #43 EGM Review Decisions & Architectural Notes](docs/ISSUE_43_REVIEW_NOTES.md)
 
 ---
 
@@ -492,14 +495,16 @@ flutter analyze
 flutter test
 ```
 
-Test files (**21 suites**):
+Test files (**23 suites**):
 - `test/mcp_client_service_test.dart` — Local HTTP server MCP tests: URL/LAN/redirect/CORS guards, TLS pinning, Streamable HTTP lifecycle, `404` re-init, `auto` Legacy SSE fallback, unsolicited RPC `-32601`, OAuth `401` challenge parsing, >12k spill, 5 MB attachment limits, and `McpCancelToken`
 - `test/mcp_server_service_test.dart` — Separated server/secret persistence, `init(forceReload: true)`, corrupt JSON quarantine, immutable slug collision avoidance, auth-change secret cleanup, and 64-char tool name sanitization
 - `test/mcp_tool_registry_safety_test.dart` — `SkillActionTypes.normalize`, annotation precedence, persona MCP scoping & `promptToolCap`, fail-closed kill-switches & automated background HITL rejection, `McpSecretRedactor` scrubbing, and `TaskPromptBuilder` checks
 - `test/mcp_transfer_bundle_test.dart` — `required_mcp_tools` bundle metadata (zero credential export), legacy bundle compatibility, missing-server detection, and persona MCP scope diffs
 - `test/mcp_servers_screen_test.dart` — `SettingsScreen` push without `ListView`, `McpServersScreen` switches & edit secret preservation, `McpServerInspectorScreen` overrides & Prompt-to-Skill import, `SkillEditorScreen` missing MCP dropdown safety, and `PersonaEditorScreen` MCP scoping card
 - `test/about_screen_test.dart` — About screen summary card, live version retrieval, GitHub/docs/releases links, and contributor credits
-- `test/ai_service_test.dart` — String-aware JSON extraction/repair (including unquoted strings/newlines), structured JSON retries, NVIDIA model filtering
+- `test/ai_service_test.dart` — String-aware JSON extraction/repair (including unquoted strings/newlines), structured JSON retries, stateless `4096` reasoning floor, buffered cross-chunk `<think>` streaming, history rollback, secret redaction, non-retryable `4xx` cutoff, and `init(forceReload: true)`
+- `test/model_catalog_service_test.dart` — URL/TLS normalization, `.X` placeholder LAN guard, blank-key `/models` vs keyed OpenRouter `/models/user` routing, 4-state pricing (`free`/`paid`/`dynamic`/`unknown`, `"-1"`, `<$0.0001`), NVIDIA free chat intersection, payload-only metadata flags, HTTP `401`/`402`/`404`/`429` mapping, secret redaction, and `filterAndSort()`
+- `test/model_lookup_ui_test.dart` — `ModelLookupSheet` `360x640` + 260dp keyboard `viewInsets` overflow safety across populated/empty filter states, metadata-gated chips, refresh error banners, and `OnboardingScreen` OpenRouter/Ollama/LAN preset lookup tests
 - `test/autonomous_routines_test.dart` — Routine serialization, 5-level `RoutineTelegramNotifyLevel`, extended guardrails (`1–100` steps / `1–60m`), neutral `hitl_timeout`, global `reorderRoutines()` persistence, paused rank retention, deletion compaction, import overwrite/append placement, FNV-1a anti-looping ledger, structured trace logging
 - `test/compact_hub_ui_test.dart` — Compact hub card components, stepper controls, responsive layout primitives, global routine `#rank` badges under filtering, drag-and-drop Reorder sheet, and `RoutineEditorScreen` `Seq #N` rank chip
 - `test/custom_skills_and_personas_test.dart` — `CustomSkill`, `RecipeStep`, expanded `SkillActionTypes` hardware/file/delivery aliases & labels, and `AgentPersona` scoping
@@ -510,7 +515,7 @@ Test files (**21 suites**):
 - `test/persona_memory_test.dart` — 3-tier memory models, atomic disk persistence, budgeted screen-aware retrieval, reflection, condensation, and bundle replication
 - `test/routine_skills_and_prompt_trace_test.dart` — Scoped routine skills, per-step/total LLM timing, prompt trace diagnostics, HITL prompt gating/redaction, `notify_user` / `ask_human`, and `type_text` wait recovery
 - `test/routine_triggers_test.dart` — Multi-trigger migration, `TriggerRegistry` matchers & `{{trigger.*}}` templating, cooldowns, queue policies, active-user gating, multi-match & buffered alarm priority ordering, `TransferBundle` sequence export/import, notify level UI, `RoutineEditorScreen` widget tests, and criteria-triggered routine teardown (`isBusyBeyondCurrentTask`, Stop overlay hide, Home return, conditional re-lock, queued burst defer, `skip` safety)
-- `test/settings_screen_test.dart` — Settings scroll stability (`ListView` absence), accessibility status caching, HITL timeout/screenshot persistence, Visual Step Snapshots mode & clear controls, and Device Access & Storage (SAF) card + background hardware toggle tests
+- `test/settings_screen_test.dart` — Settings scroll stability (`ListView` absence), accessibility status caching, HITL timeout/screenshot persistence, Visual Step Snapshots mode & clear controls, Device Access & Storage (SAF) card + background hardware toggle tests, OpenRouter chip & `'Max Output Tokens'` label, and blank-key `Fetch` + `ModelLookupSheet` selection
 - `test/task_queue_and_stop_test.dart` — `TaskQueueService` priority ordering & interactive FIFO barriers, `allowStack` tie-breaking, idle startup burst resolution, live queue reprioritization, Suspend & Yield (`waitingTasks` / `_resumeQueue`), isolated per-run HITL contexts, pre-queue/mid-run cancellation, Stop overlay sync, Queue tab `Seq #N` badges, and `AgentRuntimeService` headless init
 - `test/task_snapshot_service_test.dart` — `SnapshotSettingsService` clamping & `Off` default, `TaskSnapshotService` 3-frame ring buffer, retention/MB pruning & `TaskHistoryLogger` 100-entry `run_id` rollover cleanup, strict `Off` invariants, privacy suppression (`hasVisiblePasswordField`, multi-window `excludedPackages`, `sensitive: true` post-LLM discard, `HitlSettingsService.allowScreenshots == false`), API `< 30` graceful `null`, and `SnapshotBoundsOverlayPainter` / `StepSnapshotPreview` inspector widget tests
 - `test/telegram_ecosystem_test.dart` — `PersonaRouterService`, inline-keyboard confirmation/timeout, concurrent HITL checkpoints & `reply_to_message` routing, screenshot gating, `HITL Only` telemetry filter, chunking, multipart uploads (including `sendAudioFile`, `notifyRoutineMedia`, and live `ActionHandler` attachment deduplication), slash commands, and `final_response` extraction

@@ -4,12 +4,17 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_overlay_window/flutter_overlay_window.dart';
 import 'dart:ui';
 import '../config/feature_flags.dart';
+import '../models/ai_model_info.dart';
 import '../services/ai_service.dart';
+import '../services/model_catalog_service.dart';
 import '../services/screen_automation_service.dart';
+import '../widgets/model_lookup_sheet.dart';
 import 'home_screen.dart';
 
 class OnboardingScreen extends StatefulWidget {
-  const OnboardingScreen({super.key});
+  final AiService? aiService;
+
+  const OnboardingScreen({super.key, this.aiService});
 
   @override
   State<OnboardingScreen> createState() => _OnboardingScreenState();
@@ -20,7 +25,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   final PageController _pageController = PageController();
   final ScreenAutomationService _screenAutomationService =
       ScreenAutomationService();
-  final AiService _aiService = AiService();
+  late final AiService _aiService = widget.aiService ?? AiService();
 
   int _currentStep = 0;
   bool _isAccessibilityGranted = false;
@@ -47,30 +52,55 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   );
   bool _obscureKey = true;
   bool _isValidating = false;
+  bool _isApplyingPreset = false;
   String? _validationError;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _baseUrlController.addListener(_syncProviderFromBaseUrl);
     _loadAiDefaults();
     _checkPermissions();
   }
 
   Future<void> _loadAiDefaults() async {
     await _aiService.init();
-    if (!mounted || !_aiService.isConfigured) return;
-    setState(() {
-      _selectedProvider = 'custom';
-      _apiKeyController.text = _aiService.apiKey;
-      _baseUrlController.text = _aiService.baseUrl;
-      _modelController.text = _aiService.model;
-    });
+    final prefs = await SharedPreferences.getInstance();
+    final hasStoredEndpoint =
+        prefs.containsKey('api_base_url') || _aiService.isConfigured;
+    if (!mounted || !hasStoredEndpoint) return;
+    _isApplyingPreset = true;
+    try {
+      setState(() {
+        _selectedProvider = ModelCatalogService.detectPresetIdFromBaseUrl(
+          _aiService.baseUrl,
+        );
+        _apiKeyController.text = _aiService.apiKey;
+        _baseUrlController.text = _aiService.baseUrl;
+        _modelController.text = _aiService.model;
+      });
+    } finally {
+      _isApplyingPreset = false;
+    }
+  }
+
+  void _syncProviderFromBaseUrl() {
+    if (_isApplyingPreset || !mounted) return;
+    final detected = ModelCatalogService.detectPresetIdFromBaseUrl(
+      _baseUrlController.text,
+    );
+    if (detected != _selectedProvider) {
+      setState(() {
+        _selectedProvider = detected;
+      });
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _baseUrlController.removeListener(_syncProviderFromBaseUrl);
     _pageController.dispose();
     _apiKeyController.dispose();
     _baseUrlController.dispose();
@@ -176,29 +206,23 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   }
 
   void _selectProvider(String provider) {
-    setState(() {
-      _selectedProvider = provider;
-      _validationError = null;
-      if (provider == 'deepseek') {
-        _baseUrlController.text = 'https://api.deepseek.com';
-        _modelController.text = 'deepseek-chat';
-      } else if (provider == 'groq') {
-        _baseUrlController.text = 'https://api.groq.com/openai/v1';
-        _modelController.text = 'llama-3.3-70b-versatile';
-      } else if (provider == 'nvidia') {
-        _baseUrlController.text = AiService.nvidiaBaseUrl;
-        _modelController.text = AiService.nvidiaDefaultModel;
-      } else if (provider == 'ollama') {
-        _baseUrlController.text = 'http://10.0.2.2:11434/v1';
-        _modelController.text = 'gemma2';
-      } else if (provider == 'local') {
-        _baseUrlController.text = 'http://10.0.2.2:1234/v1';
-        _modelController.text = 'qwen2.5-7b-instruct';
-      } else {
-        _baseUrlController.clear();
-        _modelController.clear();
-      }
-    });
+    final preset = AiProviderPreset.byOnboardingId(provider);
+    _isApplyingPreset = true;
+    try {
+      setState(() {
+        _selectedProvider = preset.id;
+        _validationError = null;
+        if (preset.id == 'custom') {
+          _baseUrlController.clear();
+          _modelController.clear();
+        } else {
+          _baseUrlController.text = preset.baseUrl;
+          _modelController.text = preset.defaultModel;
+        }
+      });
+    } finally {
+      _isApplyingPreset = false;
+    }
   }
 
   Future<void> _testAndSave() async {
@@ -219,9 +243,12 @@ class _OnboardingScreenState extends State<OnboardingScreen>
       return;
     }
 
-    if (_selectedProvider != 'ollama' &&
-        _selectedProvider != 'local' &&
-        apiKey.isEmpty) {
+    final isLocal = ModelCatalogService.isLocalOrLanBaseUrl(baseUrl) ||
+        _selectedProvider == 'ollama' ||
+        _selectedProvider == 'local';
+    final effectiveApiKey = isLocal ? '' : apiKey;
+
+    if (!isLocal && effectiveApiKey.isEmpty) {
       setState(() {
         _validationError = 'API Key is required for this provider.';
         _isValidating = false;
@@ -230,47 +257,66 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     }
 
     try {
-      final models = await _aiService.fetchAvailableModels(baseUrl, apiKey);
-      if (models.isNotEmpty ||
-          _selectedProvider == 'ollama' ||
-          _selectedProvider == 'local') {
-        await _aiService.saveSettings(
-          apiKey: apiKey,
-          baseUrl: baseUrl,
-          model: model,
-        );
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setBool('onboarding_completed', true);
-
-        if (mounted) {
+      ModelCatalogResult? catalog;
+      try {
+        catalog = await _aiService.fetchModelCatalog(baseUrl, effectiveApiKey);
+      } on ModelCatalogException catch (e) {
+        if (!isLocal || e.statusCode != null) {
           setState(() {
+            _validationError = e.message;
             _isValidating = false;
           });
-
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: const Text(
-                'Configuration validated! Launching PrivateAgent...',
-              ),
-              backgroundColor: Colors.indigoAccent,
-              behavior: SnackBarBehavior.floating,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
-              ),
-            ),
-          );
-
-          Navigator.pushReplacement(
-            context,
-            MaterialPageRoute(builder: (_) => const HomeScreen()),
-          );
+          return;
         }
-      } else {
+      }
+
+      final isOpenRouter = AiService.isOpenRouterBaseUrl(baseUrl);
+      if (!isLocal &&
+          !isOpenRouter &&
+          catalog != null &&
+          catalog.models.isEmpty) {
         setState(() {
           _validationError =
               'Failed to fetch models from the server. Verify base URL and API Key.';
           _isValidating = false;
         });
+        return;
+      }
+
+      await _aiService.saveSettings(
+        apiKey: effectiveApiKey,
+        baseUrl: baseUrl,
+        model: model,
+      );
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('onboarding_completed', true);
+
+      if (mounted) {
+        setState(() {
+          _isValidating = false;
+        });
+
+        final emptyOpenRouterGuardrail =
+            isOpenRouter && catalog != null && catalog.models.isEmpty;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              emptyOpenRouterGuardrail
+                  ? 'API key verified (0 models permitted by OpenRouter account guardrails). Launching PrivateAgent...'
+                  : 'Configuration validated! Launching PrivateAgent...',
+            ),
+            backgroundColor: Colors.indigoAccent,
+            behavior: SnackBarBehavior.floating,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+        );
+
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(builder: (_) => const HomeScreen()),
+        );
       }
     } catch (e) {
       setState(() {
@@ -304,105 +350,38 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     });
 
     try {
-      final models = await _aiService.fetchAvailableModels(baseUrl, apiKey);
-
+      final catalog = await _aiService.fetchModelCatalog(baseUrl, apiKey);
+      if (!mounted) return;
       setState(() {
         _isValidating = false;
       });
 
-      if (models.isEmpty) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: const Text(
-                'No models found. Check base URL or API Key.',
-              ),
-              backgroundColor: Colors.orangeAccent,
-              behavior: SnackBarBehavior.floating,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
-              ),
-            ),
-          );
-        }
-        return;
-      }
-
-      if (mounted) {
-        final isDark = Theme.of(context).brightness == Brightness.dark;
-        showModalBottomSheet(
-          context: context,
-          backgroundColor: isDark ? const Color(0xFF161329) : Colors.white,
-          shape: const RoundedRectangleBorder(
-            borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-          ),
-          builder: (context) {
-            return SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      AiService.isNvidiaBaseUrl(baseUrl)
-                          ? 'Select a Free NVIDIA Model'
-                          : 'Select a Model',
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                        color: isDark ? Colors.white : Colors.black87,
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    Expanded(
-                      child: ListView.builder(
-                        physics: const BouncingScrollPhysics(),
-                        itemCount: models.length,
-                        itemBuilder: (context, index) {
-                          final modelName = models[index];
-                          return ListTile(
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                            ),
-                            title: Text(
-                              modelName,
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w500,
-                                color: isDark ? Colors.white70 : Colors.black87,
-                              ),
-                            ),
-                            trailing: const Icon(
-                              Icons.chevron_right_rounded,
-                              size: 18,
-                            ),
-                            onTap: () {
-                              setState(() {
-                                _modelController.text = modelName;
-                              });
-                              Navigator.pop(context);
-                            },
-                          );
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
+      final isNvidia = AiService.isNvidiaBaseUrl(baseUrl);
+      final selected = await ModelLookupSheet.show(
+        context,
+        catalog: catalog,
+        currentModel: _modelController.text,
+        title: isNvidia ? 'Select a Free NVIDIA Model' : 'Select a Model',
+        preserveInitialOrder: isNvidia,
+        onRefresh: () => _aiService.fetchModelCatalog(
+          _baseUrlController.text.trim(),
+          _apiKeyController.text.trim(),
+        ),
+      );
+      if (selected != null && mounted) {
+        setState(() {
+          _modelController.text = selected.id;
+        });
       }
     } catch (e) {
-      setState(() {
-        _isValidating = false;
-      });
       if (mounted) {
+        setState(() {
+          _isValidating = false;
+        });
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Error: ${e.toString().replaceFirst(RegExp(r'^Exception:\s*'), '')}',
+              e.toString().replaceFirst(RegExp(r'^Exception:\s*'), ''),
             ),
             backgroundColor: Colors.redAccent,
             behavior: SnackBarBehavior.floating,
@@ -1210,6 +1189,13 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                 _buildProviderCard('groq', 'Groq', Icons.speed_rounded, isDark),
                 const SizedBox(width: 10),
                 _buildProviderCard(
+                  'openrouter',
+                  'OpenRouter',
+                  Icons.alt_route_rounded,
+                  isDark,
+                ),
+                const SizedBox(width: 10),
+                _buildProviderCard(
                   'nvidia',
                   'NVIDIA',
                   Icons.memory_rounded,
@@ -1245,7 +1231,10 @@ class _OnboardingScreenState extends State<OnboardingScreen>
             child: ListView(
               physics: const BouncingScrollPhysics(),
               children: [
-                if (_selectedProvider != 'ollama' &&
+                if (!ModelCatalogService.isLocalOrLanBaseUrl(
+                      _baseUrlController.text,
+                    ) &&
+                    _selectedProvider != 'ollama' &&
                     _selectedProvider != 'local') ...[
                   _buildFormTextField(
                     controller: _apiKeyController,
@@ -1291,12 +1280,37 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                             ),
                           )
                         : Icon(
-                            Icons.sync_rounded,
+                            Icons.manage_search_rounded,
                             color: isDark ? Colors.white : Colors.black,
                           ),
-                    tooltip: 'Fetch models list',
+                    tooltip: 'Browse & search models',
                     onPressed: _isValidating ? null : _fetchModels,
                   ),
+                ),
+                ListenableBuilder(
+                  listenable: Listenable.merge([
+                    _baseUrlController,
+                    _apiKeyController,
+                  ]),
+                  builder: (context, _) {
+                    if (!AiService.isOpenRouterBaseUrl(
+                      _baseUrlController.text,
+                    )) {
+                      return const SizedBox.shrink();
+                    }
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 10, left: 4, right: 4),
+                      child: Text(
+                        'OpenRouter completions require an API key. openrouter/free routes requests to third-party free providers.',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: isDark
+                              ? const Color(0xFF94A3B8)
+                              : const Color(0xFF475569),
+                        ),
+                      ),
+                    );
+                  },
                 ),
 
                 if (_validationError != null) ...[

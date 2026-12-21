@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../main.dart';
+import '../models/ai_model_info.dart';
 import '../services/ai_service.dart';
+import '../services/model_catalog_service.dart';
 import '../services/shizuku_service.dart';
 import '../services/screen_automation_service.dart';
 import '../services/telegram_service.dart';
@@ -28,6 +30,7 @@ import '../services/snapshot_settings_service.dart';
 import '../services/task_snapshot_service.dart';
 import '../widgets/compact_hub_ui.dart';
 import '../widgets/installed_app_picker_dialog.dart';
+import '../widgets/model_lookup_sheet.dart';
 
 class SettingsScreen extends StatefulWidget {
   final AiService aiService;
@@ -55,6 +58,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   late TextEditingController _telegramTokenController;
   late TextEditingController _telegramChatIdController;
   bool _obscureKey = true;
+  bool _isApplyingPreset = false;
   bool _telegramEnabled = false;
   bool _telegramChatIdEdited = false;
   bool _isSendingTelegramTest = false;
@@ -381,6 +385,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   }
 
   void _autoSave() {
+    if (_isApplyingPreset) return;
     widget.aiService.saveSettings(
       apiKey: _apiKeyController.text.trim(),
       baseUrl: _baseUrlController.text.trim(),
@@ -414,14 +419,44 @@ class _SettingsScreenState extends State<SettingsScreen>
     });
   }
 
+  void _applyPreset({
+    String? baseUrl,
+    String? model,
+    bool clearAll = false,
+  }) {
+    _isApplyingPreset = true;
+    try {
+      if (clearAll) {
+        _baseUrlController.clear();
+        _apiKeyController.clear();
+        _modelController.clear();
+      } else {
+        if (baseUrl != null) {
+          _baseUrlController.text = baseUrl;
+        }
+        if (model != null && model.isNotEmpty) {
+          _modelController.text = model;
+        }
+      }
+    } finally {
+      _isApplyingPreset = false;
+    }
+
+    if (clearAll) {
+      widget.aiService.clearConfiguration();
+    } else {
+      _autoSave();
+    }
+  }
+
   Future<void> _fetchModels() async {
     final baseUrl = _baseUrlController.text.trim();
     final apiKey = _apiKeyController.text.trim();
 
-    if (baseUrl.isEmpty || apiKey.isEmpty) {
+    if (baseUrl.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Please enter Base URL and API Key first.'),
+          content: Text('Please enter an API Base URL first.'),
         ),
       );
       return;
@@ -440,9 +475,14 @@ class _SettingsScreenState extends State<SettingsScreen>
       isLoadingDialogOpen = false;
     });
 
-    final List<String> models;
+    ModelCatalogResult? catalog;
+    String? errorMessage;
     try {
-      models = await widget.aiService.fetchAvailableModels(baseUrl, apiKey);
+      catalog = await widget.aiService.fetchModelCatalog(baseUrl, apiKey);
+    } on ModelCatalogException catch (e) {
+      errorMessage = e.message;
+    } catch (e) {
+      errorMessage = e.toString().replaceFirst(RegExp(r'^Exception:\s*'), '');
     } finally {
       // Hide loading without ever popping SettingsScreen itself
       if (isLoadingDialogOpen && mounted) {
@@ -450,51 +490,33 @@ class _SettingsScreenState extends State<SettingsScreen>
       }
     }
 
-    if (models.isEmpty) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('No models found or error fetching models.'),
-          ),
-        );
-      }
+    if (!mounted) return;
+
+    if (errorMessage != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(errorMessage)),
+      );
       return;
     }
 
-    if (mounted) {
-      final isNvidia = AiService.isNvidiaBaseUrl(baseUrl);
-      showDialog(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(
-            isNvidia ? 'Select a Free NVIDIA Model' : 'Select a Model',
-          ),
-          content: SizedBox(
-            width: double.maxFinite,
-            height: 300,
-            child: ListView.builder(
-              itemCount: models.length,
-              itemBuilder: (context, index) {
-                return ListTile(
-                  title: Text(models[index]),
-                  onTap: () {
-                    setState(() {
-                      _modelController.text = models[index];
-                    });
-                    Navigator.pop(context);
-                  },
-                );
-              },
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel'),
-            ),
-          ],
-        ),
-      );
+    if (catalog == null) return;
+
+    final isNvidia = AiService.isNvidiaBaseUrl(baseUrl);
+    final selected = await ModelLookupSheet.show(
+      context,
+      catalog: catalog,
+      currentModel: _modelController.text,
+      title: isNvidia ? 'Select a Free NVIDIA Model' : 'Select a Model',
+      preserveInitialOrder: isNvidia,
+      onRefresh: () => widget.aiService.fetchModelCatalog(
+        _baseUrlController.text.trim(),
+        _apiKeyController.text.trim(),
+      ),
+    );
+    if (selected != null && mounted) {
+      setState(() {
+        _modelController.text = selected.id;
+      });
     }
   }
 
@@ -759,49 +781,62 @@ class _SettingsScreenState extends State<SettingsScreen>
                       style: TextStyle(fontSize: 11),
                     ),
                     tooltip: 'For local Llama.cpp or LM Studio',
-                    onPressed: () =>
-                        _baseUrlController.text = 'http://192.168.1.X:8080/v1',
+                    onPressed: () => _applyPreset(
+                      baseUrl: AiProviderPreset.localSettings.baseUrl,
+                    ),
                   ),
                   ActionChip(
                     label: const Text(
                       'Ollama Cloud',
                       style: TextStyle(fontSize: 11),
                     ),
-                    onPressed: () {
-                      _baseUrlController.text = 'https://ollama.com/v1';
-                      _modelController.text = 'gemma3:4b';
-                    },
+                    onPressed: () => _applyPreset(
+                      baseUrl: AiProviderPreset.ollamaCloud.baseUrl,
+                      model: AiProviderPreset.ollamaCloud.defaultModel,
+                    ),
                   ),
                   ActionChip(
                     label: const Text(
                       'DeepSeek',
                       style: TextStyle(fontSize: 11),
                     ),
-                    onPressed: () =>
-                        _baseUrlController.text = 'https://api.deepseek.com',
+                    onPressed: () => _applyPreset(
+                      baseUrl: AiProviderPreset.deepseek.baseUrl,
+                      model: AiProviderPreset.deepseek.defaultModel,
+                    ),
                   ),
                   ActionChip(
                     label: const Text('Groq', style: TextStyle(fontSize: 11)),
-                    onPressed: () => _baseUrlController.text =
-                        'https://api.groq.com/openai/v1',
+                    onPressed: () => _applyPreset(
+                      baseUrl: AiProviderPreset.groq.baseUrl,
+                      model: AiProviderPreset.groq.defaultModel,
+                    ),
                   ),
                   ActionChip(
                     avatar: const Icon(Icons.memory_rounded, size: 16),
                     label: const Text('NVIDIA', style: TextStyle(fontSize: 11)),
                     tooltip: 'NVIDIA NIM free endpoints',
-                    onPressed: () {
-                      _baseUrlController.text = AiService.nvidiaBaseUrl;
-                      _modelController.text = AiService.nvidiaDefaultModel;
-                    },
+                    onPressed: () => _applyPreset(
+                      baseUrl: AiProviderPreset.nvidia.baseUrl,
+                      model: AiProviderPreset.nvidia.defaultModel,
+                    ),
+                  ),
+                  ActionChip(
+                    avatar: const Icon(Icons.alt_route_rounded, size: 16),
+                    label: const Text(
+                      'OpenRouter',
+                      style: TextStyle(fontSize: 11),
+                    ),
+                    tooltip: 'OpenRouter unified model gateway',
+                    onPressed: () => _applyPreset(
+                      baseUrl: AiProviderPreset.openRouter.baseUrl,
+                      model: AiProviderPreset.openRouter.defaultModel,
+                    ),
                   ),
                   ActionChip(
                     label: const Text('Custom', style: TextStyle(fontSize: 11)),
                     tooltip: 'Clear fields',
-                    onPressed: () {
-                      _baseUrlController.clear();
-                      _apiKeyController.clear();
-                      _modelController.clear();
-                    },
+                    onPressed: () => _applyPreset(clearAll: true),
                   ),
                 ],
               ),
@@ -850,6 +885,50 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                   ),
                 ],
+              ),
+              ListenableBuilder(
+                listenable: Listenable.merge([
+                  _baseUrlController,
+                  _apiKeyController,
+                ]),
+                builder: (context, _) {
+                  if (!AiService.isOpenRouterBaseUrl(
+                    _baseUrlController.text,
+                  )) {
+                    return const SizedBox.shrink();
+                  }
+                  final hasKey = _apiKeyController.text.trim().isNotEmpty;
+                  return Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'OpenRouter completions require an API key. openrouter/free routes requests to third-party free providers.',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: isDark
+                                ? const Color(0xFF94A3B8)
+                                : const Color(0xFF475569),
+                          ),
+                        ),
+                        if (!hasKey) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            'API key required to send chat or task messages (blank key works for Fetch only).',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w500,
+                              color: isDark
+                                  ? const Color(0xFFFCD34D)
+                                  : const Color(0xFFB45309),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  );
+                },
               ),
             ],
           ),
@@ -906,7 +985,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                 controller: _maxTokensController,
                 keyboardType: TextInputType.number,
                 decoration: _buildInputDecoration(
-                  labelText: 'Context Limit (Max Tokens)',
+                  labelText: 'Max Output Tokens',
                   hintText: '1024',
                   prefixIcon: const Icon(Icons.token_rounded, size: 18),
                 ),

@@ -12,6 +12,7 @@ import 'package:private_agent/models/persona_memory.dart';
 import 'package:private_agent/screens/onboarding_screen.dart';
 import 'package:private_agent/screens/settings_screen.dart';
 import 'package:private_agent/screens/skills_personas_screen.dart';
+import 'package:private_agent/models/ai_model_info.dart';
 import 'package:private_agent/services/action_handler.dart';
 import 'package:private_agent/services/ai_service.dart';
 import 'package:private_agent/services/custom_skill_service.dart';
@@ -35,6 +36,15 @@ class _StubFetchAiService extends AiService {
   @override
   Future<List<String>> fetchAvailableModels(String baseUrl, String apiKey) {
     return fetchCompleter.future;
+  }
+
+  @override
+  Future<ModelCatalogResult> fetchModelCatalog(
+    String baseUrl,
+    String apiKey,
+  ) async {
+    final ids = await fetchAvailableModels(baseUrl, apiKey);
+    return ModelCatalogResult.fromIds(ids);
   }
 }
 
