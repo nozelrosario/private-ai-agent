@@ -314,7 +314,12 @@ Line two with \\d+ digits",
       );
       expect(service.effectiveMaxTokensForTest, 1024);
 
-      await service.saveMaxTokens(8192);
+      await service.saveAdvancedSettings(
+        temperature: 1.0,
+        maxTokens: 8192,
+        useScreenCompression: true,
+        useSystemPrompt: true,
+      );
       await service.saveSettings(
         apiKey: 'sk-test',
         baseUrl: 'https://integrate.api.nvidia.com/v1',

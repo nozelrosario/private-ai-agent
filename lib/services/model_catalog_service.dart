@@ -16,7 +16,7 @@ class ModelCatalogService {
   static const String attributionTitle = 'PrivateAgent';
 
   static final RegExp _reasoningIdPattern = RegExp(
-    r'(?:^|[/:\-_])(r1|qwq|o1|o3|o4|thinking|reasoning|glm)(?:$|[/:\-_])',
+    r'(?:^|[/:\-_])(r1|qwq|o1|o3|o4|thinking|reasoner|reasoning|glm)(?:$|[/:\-_])',
     caseSensitive: false,
   );
 

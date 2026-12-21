@@ -142,6 +142,15 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(find.text('Free Models Router'), findsOneWidget);
+        await tester.scrollUntilVisible(
+          find.text('Auto Router'),
+          80,
+          scrollable: find.descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          ),
+        );
+        await tester.pumpAndSettle();
         expect(find.text('Auto Router'), findsOneWidget);
         expect(find.text('Dynamic'), findsOneWidget);
 
@@ -157,6 +166,15 @@ void main() {
         expect(find.text('No matching models'), findsOneWidget);
 
         await tester.tap(find.text('Clear filters'));
+        await tester.pumpAndSettle();
+        await tester.scrollUntilVisible(
+          find.text('GPT-4o Mini'),
+          80,
+          scrollable: find.descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          ),
+        );
         await tester.pumpAndSettle();
         expect(find.text('GPT-4o Mini'), findsOneWidget);
 
@@ -219,6 +237,13 @@ void main() {
       WidgetTester tester, {
       AiService? aiService,
     }) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
       await tester.pumpWidget(
         MaterialApp(home: OnboardingScreen(aiService: aiService)),
       );
@@ -314,7 +339,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(requests, requestsBeforeLanBrowse);
-        expect(find.textContaining('.X'), findsOneWidget);
+        expect(find.textContaining('Replace ".X"'), findsOneWidget);
       },
     );
   });
