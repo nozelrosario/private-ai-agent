@@ -43,6 +43,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
 
   // AI config states
   String _selectedProvider = 'deepseek';
+  final Map<String, String> _draftApiKeys = <String, String>{};
   final TextEditingController _apiKeyController = TextEditingController();
   final TextEditingController _baseUrlController = TextEditingController(
     text: 'https://api.deepseek.com',
@@ -59,6 +60,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _apiKeyController.addListener(_onApiKeyChanged);
     _baseUrlController.addListener(_syncProviderFromBaseUrl);
     _loadAiDefaults();
     _checkPermissions();
@@ -66,33 +68,45 @@ class _OnboardingScreenState extends State<OnboardingScreen>
 
   Future<void> _loadAiDefaults() async {
     await _aiService.init();
+    _draftApiKeys
+      ..clear()
+      ..addAll(_aiService.apiKeysByProvider);
     final prefs = await SharedPreferences.getInstance();
     final hasStoredEndpoint =
         prefs.containsKey('api_base_url') || _aiService.isConfigured;
-    if (!mounted || !hasStoredEndpoint) return;
+    if (!mounted) return;
     _isApplyingPreset = true;
     try {
       setState(() {
-        _selectedProvider = ModelCatalogService.detectPresetIdFromBaseUrl(
-          _aiService.baseUrl,
-        );
-        _apiKeyController.text = _aiService.apiKey;
-        _baseUrlController.text = _aiService.baseUrl;
-        _modelController.text = _aiService.model;
+        if (hasStoredEndpoint) {
+          _selectedProvider = _aiService.providerId;
+          _apiKeyController.text = _aiService.apiKey;
+          _baseUrlController.text = _aiService.baseUrl;
+          _modelController.text = _aiService.model;
+        } else {
+          _apiKeyController.text = _draftApiKeys[_selectedProvider] ?? '';
+        }
       });
     } finally {
       _isApplyingPreset = false;
     }
   }
 
+  void _onApiKeyChanged() {
+    if (_isApplyingPreset || !mounted) return;
+    final cleanKey = ModelCatalogService.normalizeApiKey(_apiKeyController.text);
+    if (cleanKey.isEmpty) {
+      _draftApiKeys.remove(_selectedProvider);
+    } else {
+      _draftApiKeys[_selectedProvider] = cleanKey;
+    }
+  }
+
   void _syncProviderFromBaseUrl() {
     if (_isApplyingPreset || !mounted) return;
-    final detected = ModelCatalogService.detectPresetIdFromBaseUrl(
-      _baseUrlController.text,
-    );
-    if (detected != _selectedProvider) {
+    if (_selectedProvider != 'custom') {
       setState(() {
-        _selectedProvider = detected;
+        _selectedProvider = 'custom';
       });
     }
   }
@@ -100,6 +114,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _apiKeyController.removeListener(_onApiKeyChanged);
     _baseUrlController.removeListener(_syncProviderFromBaseUrl);
     _pageController.dispose();
     _apiKeyController.dispose();
@@ -213,9 +228,11 @@ class _OnboardingScreenState extends State<OnboardingScreen>
         _selectedProvider = preset.id;
         _validationError = null;
         if (preset.id == 'custom') {
+          _apiKeyController.clear();
           _baseUrlController.clear();
           _modelController.clear();
         } else {
+          _apiKeyController.text = _draftApiKeys[preset.id] ?? '';
           _baseUrlController.text = preset.baseUrl;
           _modelController.text = preset.defaultModel;
         }
@@ -287,6 +304,8 @@ class _OnboardingScreenState extends State<OnboardingScreen>
         apiKey: effectiveApiKey,
         baseUrl: baseUrl,
         model: model,
+        providerId: _selectedProvider,
+        updateProviderKey: !isLocal,
       );
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('onboarding_completed', true);

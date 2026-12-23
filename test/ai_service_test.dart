@@ -532,5 +532,119 @@ Line two with \\d+ digits",
       );
       expect(retryClient.calls, 1);
     });
+
+    test('migrates legacy api_key, saves/restores per-provider keys, and preserves map on clearConfiguration and updateProviderKey=false', () async {
+      SharedPreferences.setMockInitialValues({
+        'api_key': 'Bearer nvapi-legacy',
+        'api_base_url': 'https://integrate.api.nvidia.com/v1',
+        'api_model': 'z-ai/glm-5.2',
+      });
+
+      final service = AiService();
+      await service.init(forceReload: true);
+
+      // Legacy migration detects nvidia and normalizes Bearer prefix.
+      expect(service.providerId, 'nvidia');
+      expect(service.apiKeyForProvider('nvidia'), 'nvapi-legacy');
+      expect(service.apiKeysByProvider, {'nvidia': 'nvapi-legacy'});
+
+      // Save OpenRouter key separately; NVIDIA stays intact.
+      await service.saveSettings(
+        apiKey: 'sk-or-123',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        model: 'openrouter/free',
+        providerId: 'openrouter',
+      );
+      expect(service.providerId, 'openrouter');
+      expect(service.apiKeyForProvider('openrouter'), 'sk-or-123');
+      expect(service.apiKeyForProvider('nvidia'), 'nvapi-legacy');
+
+      // Save a custom key.
+      await service.saveSettings(
+        apiKey: 'sk-custom-999',
+        baseUrl: 'https://proxy.example.com/v1',
+        model: 'custom-model',
+        providerId: 'custom',
+      );
+      expect(service.apiKeyForProvider('custom'), 'sk-custom-999');
+
+      // Switching provider / editing base URL with updateProviderKey: false
+      // must not overwrite saved keys for the target provider.
+      await service.saveSettings(
+        apiKey: 'sk-or-123',
+        baseUrl: 'https://other.example.com/v1',
+        model: 'custom-model',
+        providerId: 'custom',
+        updateProviderKey: false,
+      );
+      expect(service.providerId, 'custom');
+      expect(service.apiKey, 'sk-or-123');
+      expect(service.apiKeyForProvider('custom'), 'sk-custom-999');
+      expect(service.apiKeyForProvider('openrouter'), 'sk-or-123');
+      expect(service.apiKeyForProvider('nvidia'), 'nvapi-legacy');
+
+      // Clearing configuration preserves saved per-provider keys by default.
+      await service.clearConfiguration();
+      expect(service.isConfigured, isFalse);
+      expect(service.apiKey, '');
+      expect(service.apiKeyForProvider('nvidia'), 'nvapi-legacy');
+      expect(service.apiKeyForProvider('openrouter'), 'sk-or-123');
+      expect(service.apiKeyForProvider('custom'), 'sk-custom-999');
+
+      // Reload from SharedPreferences confirms persistence.
+      final reloaded = AiService();
+      await reloaded.init(forceReload: true);
+      expect(reloaded.providerId, 'custom');
+      expect(reloaded.apiKeyForProvider('nvidia'), 'nvapi-legacy');
+      expect(reloaded.apiKeyForProvider('openrouter'), 'sk-or-123');
+      expect(reloaded.apiKeyForProvider('custom'), 'sk-custom-999');
+
+      // Clearing a single provider key removes only that entry.
+      await reloaded.saveSettings(
+        apiKey: '',
+        providerId: 'nvidia',
+        updateProviderKey: true,
+      );
+      expect(reloaded.apiKeyForProvider('nvidia'), '');
+      expect(reloaded.apiKeyForProvider('openrouter'), 'sk-or-123');
+      expect(reloaded.apiKeyForProvider('custom'), 'sk-custom-999');
+
+      // Explicit preserveProviderKeys: false clears active entry for current provider.
+      await reloaded.saveSettings(
+        apiKey: 'sk-or-123',
+        providerId: 'openrouter',
+        updateProviderKey: false,
+      );
+      await reloaded.clearConfiguration(preserveProviderKeys: false);
+      expect(reloaded.apiKeyForProvider('openrouter'), '');
+      expect(reloaded.apiKeyForProvider('custom'), 'sk-custom-999');
+    });
+
+    test('init(forceReload: true) ignores malformed api_keys_by_provider JSON and unknown preset IDs', () async {
+      SharedPreferences.setMockInitialValues({
+        'api_provider': 'unknown_provider',
+        'api_keys_by_provider': '{not valid json',
+        'api_base_url': 'https://api.groq.com/openai/v1',
+        'api_key': 'gsk-legacy',
+      });
+
+      final service = AiService();
+      await service.init(forceReload: true);
+      expect(service.providerId, 'groq');
+      expect(service.apiKeyForProvider('groq'), 'gsk-legacy');
+
+      SharedPreferences.setMockInitialValues({
+        'api_provider': 'deepseek',
+        'api_keys_by_provider': jsonEncode({
+          'deepseek': 'sk-ds',
+          'bad_id': 'sk-drop-me',
+          'nvidia': '   ',
+        }),
+        'api_base_url': 'https://api.deepseek.com',
+        'api_key': 'sk-ds',
+      });
+      await service.init(forceReload: true);
+      expect(service.apiKeysByProvider, {'deepseek': 'sk-ds'});
+    });
   });
 }
