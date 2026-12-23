@@ -87,6 +87,14 @@ class AiProviderPreset {
     requiresApiKey: false,
   );
 
+  static const AiProviderPreset ollamaLocalSettings = AiProviderPreset(
+    id: 'ollama',
+    label: 'Ollama (Local)',
+    baseUrl: 'http://10.0.2.2:11434/v1',
+    defaultModel: 'gemma2',
+    requiresApiKey: false,
+  );
+
   static const AiProviderPreset ollamaCloud = AiProviderPreset(
     id: 'ollama_cloud',
     label: 'Ollama Cloud',
@@ -131,6 +139,7 @@ class AiProviderPreset {
 
   static const List<AiProviderPreset> settingsPresets = [
     localSettings,
+    ollamaLocalSettings,
     ollamaCloud,
     deepseek,
     groq,
@@ -141,6 +150,13 @@ class AiProviderPreset {
 
   static AiProviderPreset byOnboardingId(String id) {
     for (final preset in onboardingPresets) {
+      if (preset.id == id) return preset;
+    }
+    return custom;
+  }
+
+  static AiProviderPreset bySettingsId(String id) {
+    for (final preset in settingsPresets) {
       if (preset.id == id) return preset;
     }
     return custom;

@@ -421,9 +421,13 @@ void main() {
         expect(find.byType(ListView), findsNothing);
         expect(find.text('Max Output Tokens'), findsOneWidget);
 
-        final openRouterChip = find.widgetWithText(ActionChip, 'OpenRouter');
-        await tester.ensureVisible(openRouterChip);
-        await tester.tap(openRouterChip);
+        final providerDropdown = find.byKey(
+          const ValueKey('settings_ai_provider_dropdown'),
+        );
+        await tester.ensureVisible(providerDropdown);
+        await tester.tap(providerDropdown);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('OpenRouter').last);
         await tester.pumpAndSettle();
 
         expect(
@@ -474,6 +478,103 @@ void main() {
         expect(find.text('Select a Model'), findsNothing);
         expect(find.byType(ListView), findsNothing);
         expect(find.text('deepseek/deepseek-r1:free'), findsWidgets);
+      },
+    );
+
+    testWidgets(
+      'AI Provider dropdown includes Ollama (Local) and persists/restores per-provider API keys',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({
+          'api_provider': 'nvidia',
+          'api_key': 'nvapi-saved',
+          'api_base_url': 'https://integrate.api.nvidia.com/v1',
+          'api_model': 'z-ai/glm-5.2',
+          'api_keys_by_provider': jsonEncode({
+            'nvidia': 'nvapi-saved',
+            'custom': 'sk-custom-saved',
+          }),
+        });
+
+        final aiService = AiService();
+        await aiService.init(forceReload: true);
+        await tester.pumpWidget(buildTestSettingsScreen(aiService: aiService));
+        await tester.pumpAndSettle();
+
+        final providerDropdown = find.byKey(
+          const ValueKey('settings_ai_provider_dropdown'),
+        );
+        TextField fieldWithLabel(String label) => tester.widget<TextField>(
+          find.byWidgetPredicate(
+            (w) => w is TextField && w.decoration?.labelText == label,
+          ),
+        );
+        Finder finderWithLabel(String label) => find.byWidgetPredicate(
+          (w) => w is TextField && w.decoration?.labelText == label,
+        );
+
+        Future<void> selectDropdownOption(String label) async {
+          await tester.ensureVisible(providerDropdown);
+          await tester.tap(providerDropdown);
+          await tester.pumpAndSettle();
+          await tester.tap(find.text(label).last);
+          await tester.pumpAndSettle();
+        }
+
+        // Starts on NVIDIA with its saved key.
+        expect(fieldWithLabel('API Key').controller?.text, 'nvapi-saved');
+
+        // Verify both Ollama (Local) and Ollama Cloud are distinct options.
+        await tester.ensureVisible(providerDropdown);
+        await tester.tap(providerDropdown);
+        await tester.pumpAndSettle();
+        expect(find.text('Ollama (Local)'), findsOneWidget);
+        expect(find.text('Ollama Cloud'), findsOneWidget);
+        await tester.tap(find.text('OpenRouter').last);
+        await tester.pumpAndSettle();
+
+        // Switching to OpenRouter clears the field without deleting NVIDIA's key.
+        expect(fieldWithLabel('API Key').controller?.text, '');
+        await tester.enterText(finderWithLabel('API Key'), 'sk-or-entered');
+        await tester.pumpAndSettle();
+        expect(aiService.apiKeyForProvider('openrouter'), 'sk-or-entered');
+        expect(aiService.apiKeyForProvider('nvidia'), 'nvapi-saved');
+
+        // Switching back to NVIDIA restores NVIDIA's key.
+        await selectDropdownOption('NVIDIA');
+        expect(fieldWithLabel('API Key').controller?.text, 'nvapi-saved');
+
+        // Editing Base URL switches dropdown to Custom without changing API Key
+        // or clobbering the previously saved custom key.
+        await tester.enterText(
+          finderWithLabel('API Base URL'),
+          'https://my-proxy.example.com/v1',
+        );
+        await tester.pumpAndSettle();
+        expect(aiService.providerId, 'custom');
+        expect(fieldWithLabel('API Key').controller?.text, 'nvapi-saved');
+        expect(aiService.apiKeyForProvider('custom'), 'sk-custom-saved');
+        expect(aiService.apiKeyForProvider('nvidia'), 'nvapi-saved');
+
+        // Selecting Custom clears visible UI fields without deleting saved keys.
+        await selectDropdownOption('Custom');
+        expect(fieldWithLabel('API Key').controller?.text, '');
+        expect(fieldWithLabel('API Base URL').controller?.text, '');
+        expect(fieldWithLabel('Model').controller?.text, '');
+        expect(aiService.apiKeyForProvider('custom'), 'sk-custom-saved');
+        expect(aiService.apiKeyForProvider('nvidia'), 'nvapi-saved');
+        expect(aiService.apiKeyForProvider('openrouter'), 'sk-or-entered');
+
+        // Manually clearing OpenRouter's key removes it from storage.
+        await selectDropdownOption('OpenRouter');
+        expect(fieldWithLabel('API Key').controller?.text, 'sk-or-entered');
+        await tester.enterText(finderWithLabel('API Key'), '');
+        await tester.pumpAndSettle();
+        expect(aiService.apiKeyForProvider('openrouter'), '');
+
+        await selectDropdownOption('NVIDIA');
+        expect(fieldWithLabel('API Key').controller?.text, 'nvapi-saved');
+        await selectDropdownOption('OpenRouter');
+        expect(fieldWithLabel('API Key').controller?.text, '');
       },
     );
   });
