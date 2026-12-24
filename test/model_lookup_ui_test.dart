@@ -375,16 +375,19 @@ void main() {
           matching: find.byType(Scrollable),
         );
 
-        Future<void> tapProviderCard(String label) async {
+        Future<void> tapProviderCard(String label, double targetOffset) async {
+          final scrollState =
+              tester.state<ScrollableState>(providerStripScrollable);
+          final position = scrollState.position;
+          final clamped = targetOffset.isInfinite
+              ? position.maxScrollExtent
+              : targetOffset.clamp(
+                  position.minScrollExtent,
+                  position.maxScrollExtent,
+                );
+          position.jumpTo(clamped);
+          await tester.pumpAndSettle();
           final target = find.text(label);
-          if (target.evaluate().isEmpty) {
-            await tester.scrollUntilVisible(
-              target,
-              150,
-              scrollable: providerStripScrollable,
-            );
-          }
-          await tester.ensureVisible(target);
           await tester.tap(target);
           await tester.pumpAndSettle();
         }
@@ -392,35 +395,21 @@ void main() {
         expect(apiKeyField().controller?.text, 'nvapi-onboarding');
 
         // Switch to OpenRouter and type a draft key.
-        await tapProviderCard('OpenRouter');
+        await tapProviderCard('OpenRouter', 120);
         expect(apiKeyField().controller?.text, '');
 
         await tester.enterText(apiKeyFinder(), 'sk-or-draft');
         await tester.pumpAndSettle();
 
         // Switch to Custom clears UI fields without erasing saved keys.
-        await tapProviderCard('Custom');
+        await tapProviderCard('Custom', double.infinity);
         expect(apiKeyField().controller?.text, '');
 
         // Switch back to NVIDIA and OpenRouter to verify restoration.
-        if (find.text('NVIDIA').evaluate().isEmpty) {
-          await tester.scrollUntilVisible(
-            find.text('NVIDIA'),
-            -150,
-            scrollable: providerStripScrollable,
-          );
-        }
-        await tapProviderCard('NVIDIA');
+        await tapProviderCard('NVIDIA', 220);
         expect(apiKeyField().controller?.text, 'nvapi-onboarding');
 
-        if (find.text('OpenRouter').evaluate().isEmpty) {
-          await tester.scrollUntilVisible(
-            find.text('OpenRouter'),
-            -150,
-            scrollable: providerStripScrollable,
-          );
-        }
-        await tapProviderCard('OpenRouter');
+        await tapProviderCard('OpenRouter', 120);
         expect(apiKeyField().controller?.text, 'sk-or-draft');
       },
     );
