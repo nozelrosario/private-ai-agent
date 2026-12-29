@@ -9,7 +9,7 @@ Welcome to the **PrivateAgent** Knowledge Base. This documentation serves as the
 1. **[Master Technical Knowledge Base](docs/KNOWLEDGE_BASE.md)**
    - System Overview & Core Philosophy
    - Complete File-by-File Inventory (`lib/`, `android/`, `local_plugins/`, `test/`)
-   - Subsystem Deep-Dives (Accessibility, Headless Engine & Routine Closure, LLM JSON Repair, Skill Memory, Recovery Engine, LLM Composer & 4-Tab Evaluation Workbench w/ Golden Regression Suite, Auto-Select Persona Routing, 3-Tier Persona Memory, Multi-Trigger Routines & Global Priority Sequencing, Barrier-Safe Priority/FIFO Queue with HITL Suspend/Yield & Floating Stop Pill, Agentic HITL Channels, Telegram Ecosystem, Transfer Hub, Dual-Channel Signing, Unified Native Phone/Hardware/Scoped File Tools & Origin-Channel Delivery, Opt-In Visual Step Snapshots & Bounds Inspector)
+   - Subsystem Deep-Dives (Accessibility, Headless Engine & Routine Closure, LLM JSON Repair & Streaming Structured JSON, Skill Memory, Recovery Engine, Adaptive 2-Stage LLM Composer & 4-Tab Evaluation Workbench w/ Golden Regression Suite, Stage-1 Auto-Select Persona Triage & `request_tools` Escape Hatch, 3-Tier Persona Memory, Multi-Trigger Routines & Global Priority Sequencing, Barrier-Safe Priority/FIFO Queue with HITL Suspend/Yield & Floating Stop Pill, Agentic HITL Channels, Telegram Ecosystem, Transfer Hub, Dual-Channel Signing, Unified Native Phone/Hardware/Scoped File Tools & Origin-Channel Delivery, Opt-In Visual Step Snapshots & Bounds Inspector)
    - Native `MethodChannel` & `EventChannel` Reference
    - On-Device Storage Locations & File Formats
 2. **[Architecture & Workflow Diagrams](docs/ARCHITECTURE_DIAGRAMS.md)**

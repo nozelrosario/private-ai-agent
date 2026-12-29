@@ -27,6 +27,7 @@ import 'about_screen.dart';
 import '../services/persona_service.dart';
 import '../services/persona_memory_service.dart';
 import '../services/persona_router_service.dart';
+import '../services/prompt_context_optimizer.dart';
 import '../services/custom_skill_service.dart';
 import '../services/routine_service.dart';
 import '../services/routine_ledger_service.dart';
@@ -215,34 +216,46 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       );
       if (chatGen != _chatRequestGeneration) return;
       String? ecosystemContext;
-      final originDirective = AgentToolRegistry.buildOriginDirective(
-        TaskOriginContext.homeChat(),
-      );
-      if (isAgent) {
+      final isPureChatIntent =
+          routingDecision.intentType == EcosystemIntentType.chat;
+      final agentToolScope = isAgent
+          ? routingDecision.toTaskToolScope(allowEmptyForChat: true)
+          : null;
+      if (isAgent && !isPureChatIntent) {
+        final originDirective = AgentToolRegistry.buildOriginDirective(
+          TaskOriginContext.homeChat(),
+        );
         final scopedSkills = CustomSkillService().getSkillsByIds(
           activePersona.assignedSkillIds,
           includeDisabled: false,
           includeDrafts: false,
         );
-        final skillsBlock = scopedSkills.isNotEmpty
-            ? 'Active Persona: ${activePersona.name}\nScoped Skills Available: ${scopedSkills.map((s) => '${s.name} (${s.description})').join('; ')}'
+        final slicedSkills = PromptContextOptimizer.selectRelevantSkills(
+          effectiveQuery,
+          scopedSkills,
+          maxFull: PromptContextOptimizer.chatScopedSkillCap,
+          forceIncludeIds: routingDecision.candidateSkillIds.toSet(),
+        );
+        final skillsBlock = slicedSkills.top.isNotEmpty
+            ? 'Active Persona: ${activePersona.name}\nScoped Skills Available: ${slicedSkills.top.map((s) => '${s.name} (${s.description})').join('; ')}${slicedSkills.rest.isNotEmpty ? ' (+${slicedSkills.rest.length} more skills available via execute_task)' : ''}'
             : '';
         ecosystemContext = skillsBlock.isNotEmpty
             ? '$originDirective\n\n$skillsBlock'
             : originDirective;
       }
-      final stream = _aiService
-          .sendMessageStream(
-            effectiveQuery,
-            isAgentMode: isAgent,
-            persona: activePersona,
-            origin: TaskOriginContext.homeChat(),
-            systemPromptAppendix: activePersona.systemPromptModifier,
-            temperatureOverride: activePersona.temperatureOverride,
-            memoryContext: memoryContext,
-            ecosystemContext: ecosystemContext,
-          )
-          .timeout(
+      final stream = AiService.runWithTaskOptions(
+        toolScope: agentToolScope,
+        body: () => _aiService.sendMessageStream(
+          effectiveQuery,
+          isAgentMode: isAgent,
+          persona: activePersona,
+          origin: TaskOriginContext.homeChat(),
+          systemPromptAppendix: activePersona.systemPromptModifier,
+          temperatureOverride: activePersona.temperatureOverride,
+          memoryContext: memoryContext,
+          ecosystemContext: ecosystemContext,
+        ),
+      ).timeout(
             const Duration(seconds: 90),
             onTimeout: (sink) {
               sink.addError(
@@ -291,6 +304,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           persona: activePersona,
           taskSource: QueuedTaskSource.homeChat,
           originContext: TaskOriginContext.homeChat(),
+          initialToolScope: isPureChatIntent ? null : agentToolScope,
+          candidateSkillIds: routingDecision.candidateSkillIds,
           onQueued: (position) {
             if (mounted) {
               setState(() {

@@ -28,6 +28,7 @@ import '../models/mcp_server.dart';
 import 'agent_tool_registry.dart';
 import 'mcp_auth_provider.dart';
 import 'mcp_server_service.dart';
+import 'prompt_context_optimizer.dart';
 import 'snapshot_settings_service.dart';
 import 'task_prompt_builder.dart';
 import 'task_snapshot_service.dart';
@@ -548,14 +549,185 @@ class TaskExecutor {
         allowGenericBrowserShortcut: allowGenericBrowserShortcut,
       );
 
-  String _buildTaskSystemPrompt({AgentPersona? persona}) {
+  String _buildTaskSystemPrompt({
+    AgentPersona? persona,
+    TaskToolScope? toolScope,
+  }) {
     return TaskPromptBuilder.buildTaskSystemPrompt(
       toolRegistry: _toolRegistry,
       origin: _effectiveOriginContext,
       persona: persona,
+      toolScope: toolScope,
       includeNotifyUser: onNotifyHuman != null,
       includeAskHuman: onHumanInputRequired != null,
       hitlChannelLabel: hitlChannelLabel,
+    );
+  }
+
+  /// Resolves a task-sticky [TaskToolScope] once before the loop starts.
+  /// - Active recipes hydrate only categories/MCPs referenced by recipe steps.
+  /// - Caller-supplied [initialToolScope] from Stage-1 Persona triage is reused.
+  /// - Large MCP catalogs without a caller scope run a compact Stage-1 index
+  ///   selector once (falling back cleanly to Tier-0 heuristic/compact index).
+  Future<TaskToolScope> _resolveInitialTaskToolScope({
+    required String goal,
+    required AgentPersona persona,
+    CustomSkill? activeRecipe,
+    List<ResolvedRecipeStep> expandedRecipeSteps = const [],
+    TaskToolScope? initialToolScope,
+  }) async {
+    final mcpService = McpServerService();
+    final eligibleMcpTools = mcpService.eligibleTools(
+      persona: persona,
+      origin: _effectiveOriginContext,
+    );
+
+    if (activeRecipe != null && expandedRecipeSteps.isNotEmpty) {
+      return PromptContextOptimizer.buildTier0TaskScope(
+        goal: goal,
+        eligibleMcpTools: eligibleMcpTools,
+        activeRecipe: activeRecipe,
+        recipeActionHints: expandedRecipeSteps
+            .map((s) => s.step.actionTypeHint ?? SkillActionTypes.custom),
+        personaMcpGuidance: persona.mcpUsageGuidance ?? '',
+      );
+    }
+
+    if (initialToolScope != null) {
+      return TaskToolScope(
+        allowedCategoryKeys: initialToolScope.allowedCategoryKeys,
+        allowedMcpServerSlugs: initialToolScope.allowedMcpServerSlugs,
+        allowedMcpToolNames: initialToolScope.allowedMcpToolNames,
+        includeNativeTools: initialToolScope.includeNativeTools,
+        includeMcpTools:
+            initialToolScope.includeMcpTools && eligibleMcpTools.isNotEmpty,
+        compactMcpIndexOnly: initialToolScope.compactMcpIndexOnly,
+        allowRequestToolsEscapeHatch: true,
+      );
+    }
+
+    final tier0 = PromptContextOptimizer.buildTier0TaskScope(
+      goal: goal,
+      eligibleMcpTools: eligibleMcpTools,
+      personaMcpGuidance: persona.mcpUsageGuidance ?? '',
+    );
+
+    if (eligibleMcpTools.length <=
+        PromptContextOptimizer.largeMcpToolThreshold) {
+      return tier0;
+    }
+
+    final eligibleServers = mcpService.eligibleServers(
+      persona: persona,
+      origin: _effectiveOriginContext,
+    );
+    if (eligibleServers.isEmpty) return tier0;
+
+    final serverIndex = eligibleServers
+        .map(
+          (s) => mcpService.getServerCapabilityFingerprint(
+            s,
+            persona: persona,
+            origin: _effectiveOriginContext,
+          ),
+        )
+        .where((fp) => fp.isNotEmpty)
+        .toList();
+    if (serverIndex.isEmpty) return tier0;
+
+    try {
+      const selectorSystem = '''
+Select the minimal native tool categories and MCP servers needed for this task.
+Categories: files_media, camera_hardware, device_telemetry, personal_os
+JSON ONLY: {"categories": [], "mcp_servers": []}
+''';
+      final selectorPrompt = '''
+TASK: $goal
+MCP SERVERS:
+${serverIndex.map((s) => '- $s').join('\n')}
+''';
+      final decoded = await _raceWithCancel(
+        _aiService.sendStructuredJsonRequest(
+          systemPrompt: selectorSystem,
+          prompt: selectorPrompt,
+          minMaxTokens: 384,
+          temperatureOverride: 0.1,
+          parseRetries: 0,
+          maxRetries: 1,
+          stream: true,
+          isCancelled: () => _cancelled,
+        ),
+      );
+      if (decoded != null) {
+        final parsed = PromptContextOptimizer.parseRequestToolsParams(
+          decoded,
+          knownServers: eligibleServers,
+        );
+        return TaskToolScope(
+          allowedCategoryKeys: parsed.includeAllNative
+              ? null
+              : (parsed.categories.isNotEmpty
+                  ? parsed.categories
+                  : tier0.allowedCategoryKeys),
+          allowedMcpServerSlugs: parsed.includeAllMcp
+              ? null
+              : parsed.mcpServerSlugs,
+          includeNativeTools: true,
+          includeMcpTools:
+              parsed.includeAllMcp || parsed.mcpServerSlugs.isNotEmpty,
+          compactMcpIndexOnly: false,
+          allowRequestToolsEscapeHatch: true,
+        );
+      }
+    } catch (e) {
+      developer.log(
+        'Stage-1 task tool scope selector fallback: $e',
+        name: 'TaskExecutor',
+      );
+    }
+    return tier0;
+  }
+
+  ({TaskToolScope nextScope, String summary}) _handleRequestToolsAction(
+    Map<String, dynamic> params,
+    TaskToolScope currentScope, {
+    required AgentPersona persona,
+  }) {
+    final eligibleServers = McpServerService().eligibleServers(
+      persona: persona,
+      origin: _effectiveOriginContext,
+    );
+    final parsed = PromptContextOptimizer.parseRequestToolsParams(
+      params,
+      knownServers: eligibleServers,
+    );
+    final hasAnyRequest = parsed.includeAllNative ||
+        parsed.includeAllMcp ||
+        parsed.categories.isNotEmpty ||
+        parsed.mcpServerSlugs.isNotEmpty;
+    final nextScope = hasAnyRequest
+        ? currentScope.expand(
+            categories: parsed.categories,
+            mcpServerSlugs: parsed.mcpServerSlugs,
+            includeAllNative: parsed.includeAllNative,
+            includeAllMcp: parsed.includeAllMcp,
+          )
+        : currentScope.expand(includeAllNative: true, includeAllMcp: true);
+
+    final parts = <String>[];
+    if (parsed.includeAllNative || !hasAnyRequest) {
+      parts.add('all native categories');
+    } else if (parsed.categories.isNotEmpty) {
+      parts.add('categories: ${parsed.categories.join(', ')}');
+    }
+    if (parsed.includeAllMcp || !hasAnyRequest) {
+      parts.add('all MCP servers');
+    } else if (parsed.mcpServerSlugs.isNotEmpty) {
+      parts.add('MCP servers: ${parsed.mcpServerSlugs.join(', ')}');
+    }
+    return (
+      nextScope: nextScope,
+      summary: 'Unlocked ${parts.join('; ')} for subsequent steps.',
     );
   }
 
@@ -590,6 +762,8 @@ class TaskExecutor {
     AgentPersona? sandboxPersona,
     AgentPersona? overridePersona,
     Map<String, String>? sandboxParameters,
+    TaskToolScope? initialToolScope,
+    List<String>? candidateSkillIds,
     String? runId,
   }) async {
     _cancelled = false;
@@ -606,6 +780,8 @@ class TaskExecutor {
         sandboxPersona: sandboxPersona,
         overridePersona: overridePersona,
         sandboxParameters: sandboxParameters,
+        initialToolScope: initialToolScope,
+        candidateSkillIds: candidateSkillIds,
         runId: runId,
       );
     } finally {
@@ -619,6 +795,8 @@ class TaskExecutor {
     AgentPersona? sandboxPersona,
     AgentPersona? overridePersona,
     Map<String, String>? sandboxParameters,
+    TaskToolScope? initialToolScope,
+    List<String>? candidateSkillIds,
     String? runId,
   }) async {
     final isSandboxMode = sandboxSkill != null || sandboxPersona != null;
@@ -790,6 +968,7 @@ class TaskExecutor {
         results: results,
         sandboxSkill: sandboxSkill,
         sandboxParameters: sandboxParameters,
+        candidateSkillIds: candidateSkillIds,
         onLlmDurationMeasured: (ms) => totalLlmDurationMs += ms,
       );
       if (_cancelled) return 'Task cancelled.';
@@ -798,6 +977,20 @@ class TaskExecutor {
       final List<ResolvedRecipeStep> expandedRecipeSteps = skillSetup.expandedSteps;
       int recipeStepIndex = 0;
       final Set<int> confirmedRecipeSteps = {};
+
+      var activeToolScope = await _resolveInitialTaskToolScope(
+        goal: userGoal,
+        persona: effectivePersona,
+        activeRecipe: activeRecipe,
+        expandedRecipeSteps: expandedRecipeSteps,
+        initialToolScope: initialToolScope,
+      );
+      if (_cancelled) return 'Task cancelled.';
+      var scopedHasMcp = _toolRegistry.hasEligibleMcpCapabilities(
+        persona: effectivePersona,
+        origin: _effectiveOriginContext,
+        scope: activeToolScope,
+      );
       final List<String> executedActionHistory = [];
 
       if (activeRecipe != null && expandedRecipeSteps.isNotEmpty) {
@@ -1030,7 +1223,7 @@ class TaskExecutor {
         if (_cancelled) return 'Task cancelled.';
         final memoryBlock = memoryContext.isNotEmpty ? '\n$memoryContext\n' : '';
 
-        final stepQuestion = hasEligibleMcp
+        final stepQuestion = scopedHasMcp
             ? 'Step ${step + 1}/${_aiService.maxSteps}. First check if an MCP EXTERNAL TOOL (`mcp__*`) or NATIVE TOOL handles this request directly before touching Chrome/Google Search or UI. Otherwise inspect the screen dump and coordinates. What is the next action?'
             : 'Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. What is the next action?';
 
@@ -1081,7 +1274,10 @@ $stepQuestion''';
           final aiFuture = AiService.runWithCancellationCheck(
             () => _cancelled,
             () => _aiService.sendTaskMessage(
-              _buildTaskSystemPrompt(persona: effectivePersona),
+              _buildTaskSystemPrompt(
+                persona: effectivePersona,
+                toolScope: activeToolScope,
+              ),
               prompt,
               temperatureOverride: effectivePersona.temperatureOverride,
             ),
@@ -1189,7 +1385,10 @@ $stepQuestion''';
               AiService.runWithCancellationCheck(
                 () => _cancelled,
                 () => _aiService.sendTaskMessage(
-                  _buildTaskSystemPrompt(persona: effectivePersona),
+                  _buildTaskSystemPrompt(
+                    persona: effectivePersona,
+                    toolScope: activeToolScope,
+                  ),
                   prompt,
                   temperatureOverride: effectivePersona.temperatureOverride,
                 ),
@@ -1328,6 +1527,40 @@ $stepQuestion''';
               )
             : null;
         inFlightStepDebug = stepDebugPayload;
+
+        // 4.4 Self-healing escape hatch: expand hidden native/MCP tool schemas on demand
+        if (action == 'request_tools') {
+          final expansion = _handleRequestToolsAction(
+            params,
+            activeToolScope,
+            persona: effectivePersona,
+          );
+          activeToolScope = expansion.nextScope;
+          scopedHasMcp = _toolRegistry.hasEligibleMcpCapabilities(
+            persona: effectivePersona,
+            origin: _effectiveOriginContext,
+            scope: activeToolScope,
+          );
+          final safeParams = _redactParams(params, sensitiveValues);
+          results.add('Step ${step + 1}: ${expansion.summary}');
+          executedActionHistory.add(
+            'Step ${step + 1}: request_tools($safeParams) -> ${expansion.summary}',
+          );
+          executionTrace.add({
+            'step': step + 1,
+            'action': action,
+            'params': safeParams,
+            'reasoning': _redactSensitiveText(reasoning, sensitiveValues),
+            'result': expansion.summary,
+            'status': 'success',
+            'scope': activeToolScope.toDebugMap(),
+            if (stepDebugPayload != null) 'debug': stepDebugPayload,
+            'timestamp': DateTime.now().toIso8601String(),
+          });
+          inFlightStepDebug = null;
+          skipNextScreenStall = true;
+          continue;
+        }
 
         // 4.5 Handle native HITL tools before screen-action execution / is_complete
         if (action == SkillActionTypes.notifyUser) {
@@ -2873,6 +3106,19 @@ $prompt''';
     final List<String> executedActionHistory = [];
     final List<ActionStep> executedSteps = [];
 
+    var activeToolScope = await _resolveInitialTaskToolScope(
+      goal: effectiveGoal,
+      persona: persona,
+      activeRecipe: activeRecipe,
+      expandedRecipeSteps: expandedRecipeSteps,
+    );
+    if (_cancelled) return 'Routine cancelled.';
+    var scopedHasMcp = _toolRegistry.hasEligibleMcpCapabilities(
+      persona: persona,
+      origin: _effectiveOriginContext,
+      scope: activeToolScope,
+    );
+
     if (activeRecipe != null && expandedRecipeSteps.isNotEmpty) {
       _report(
         'Routine matched Skill Recipe: "${activeRecipe.name}" (${expandedRecipeSteps.length} steps)...',
@@ -3166,7 +3412,7 @@ SUCCESS CRITERIA: $effectiveCriteria
 $triggerContextBlock$personaModifier$memoryBlock$recipeDirective$ledgerContext$historyBlock
 CURRENT SCREEN TEXT DUMP:
 $screenContent$prevResultStr$failureHint
-${hasEligibleMcp ? 'Step ${step + 1}/$maxSteps. First check if an MCP EXTERNAL TOOL (`mcp__*`) or NATIVE TOOL handles progress toward the success criteria directly before using Chrome or UI taps; otherwise inspect the screen dump and coordinates. What is the single next action?' : 'Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the single next action to make progress toward the success criteria?'}
+${scopedHasMcp ? 'Step ${step + 1}/$maxSteps. First check if an MCP EXTERNAL TOOL (`mcp__*`) or NATIVE TOOL handles progress toward the success criteria directly before using Chrome or UI taps; otherwise inspect the screen dump and coordinates. What is the single next action?' : 'Step ${step + 1}/$maxSteps. Look at the text dump and coordinates. What is the single next action to make progress toward the success criteria?'}
 ''';
 
       final scrubbedPrompt = _redactSensitiveText(prompt, sensitiveValues);
@@ -3213,7 +3459,10 @@ ${hasEligibleMcp ? 'Step ${step + 1}/$maxSteps. First check if an MCP EXTERNAL T
         final aiFuture = AiService.runWithCancellationCheck(
           () => _cancelled,
           () => _aiService.sendTaskMessage(
-            _buildTaskSystemPrompt(persona: persona),
+            _buildTaskSystemPrompt(
+              persona: persona,
+              toolScope: activeToolScope,
+            ),
             prompt,
             temperatureOverride: persona.temperatureOverride,
           ),
@@ -3306,7 +3555,10 @@ ${hasEligibleMcp ? 'Step ${step + 1}/$maxSteps. First check if an MCP EXTERNAL T
             AiService.runWithCancellationCheck(
               () => _cancelled,
               () => _aiService.sendTaskMessage(
-                _buildTaskSystemPrompt(persona: persona),
+                _buildTaskSystemPrompt(
+                  persona: persona,
+                  toolScope: activeToolScope,
+                ),
                 prompt,
                 temperatureOverride: persona.temperatureOverride,
               ),
@@ -3421,6 +3673,39 @@ ${hasEligibleMcp ? 'Step ${step + 1}/$maxSteps. First check if an MCP EXTERNAL T
           : null;
 
       inFlightStepDebug = stepDebugPayload;
+
+      if (action == 'request_tools') {
+        final expansion = _handleRequestToolsAction(
+          params,
+          activeToolScope,
+          persona: persona,
+        );
+        activeToolScope = expansion.nextScope;
+        scopedHasMcp = _toolRegistry.hasEligibleMcpCapabilities(
+          persona: persona,
+          origin: _effectiveOriginContext,
+          scope: activeToolScope,
+        );
+        final safeParams = _redactParams(params, sensitiveValues);
+        results.add('Step ${step + 1}: ${expansion.summary}');
+        executedActionHistory.add(
+          'Step ${step + 1}: request_tools($safeParams) -> ${expansion.summary}',
+        );
+        executionTrace.add({
+          'step': step + 1,
+          'action': action,
+          'params': safeParams,
+          'reasoning': _redactSensitiveText(reasoning, sensitiveValues),
+          'result': expansion.summary,
+          'status': 'success',
+          'scope': activeToolScope.toDebugMap(),
+          if (stepDebugPayload != null) 'debug': stepDebugPayload,
+          'timestamp': DateTime.now().toIso8601String(),
+        });
+        inFlightStepDebug = null;
+        skipNextScreenStall = true;
+        continue;
+      }
 
       if (action == SkillActionTypes.notifyUser) {
         final notifyOutcome = await _handleNotifyUserAction(
@@ -4403,6 +4688,7 @@ ${hasEligibleMcp ? 'Step ${step + 1}/$maxSteps. First check if an MCP EXTERNAL T
     required List<String> results,
     CustomSkill? sandboxSkill,
     Map<String, String>? sandboxParameters,
+    List<String>? candidateSkillIds,
     void Function(int durationMs)? onLlmDurationMeasured,
   }) async {
     SkillMatchResult? matchedSkillResult;
@@ -4462,6 +4748,7 @@ ${hasEligibleMcp ? 'Step ${step + 1}/$maxSteps. First check if an MCP EXTERNAL T
                     routingInput,
                     scoped,
                     temperatureOverride: persona.temperatureOverride,
+                    candidateSkillIds: candidateSkillIds,
                     onDiagnostic: (d) => diagnostic = d,
                   )
                   .timeout(const Duration(seconds: 25), onTimeout: () => null),

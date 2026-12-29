@@ -20,6 +20,7 @@ import 'mcp_server_service.dart';
 import 'persona_memory_service.dart';
 import 'persona_router_service.dart';
 import 'persona_service.dart';
+import 'prompt_context_optimizer.dart';
 import 'routine_scheduler_service.dart';
 import 'routine_service.dart';
 import 'screen_automation_service.dart';
@@ -1337,13 +1338,23 @@ class TelegramService {
       // 9. Build Persona Ecosystem Context & Memory
       await McpServerService().init();
       final telegramOrigin = TaskOriginContext.telegram(chatId: chatId);
-      final originDirective = AgentToolRegistry.buildOriginDirective(
-        telegramOrigin,
-      );
-      final personaSkillsCtx = _buildEcosystemContext(chosenPersona);
-      final ecosystemContext = personaSkillsCtx.isNotEmpty
-          ? '$originDirective\n\n$personaSkillsCtx'
-          : originDirective;
+      final isPureChatIntent =
+          decision.intentType == EcosystemIntentType.chat;
+      final agentToolScope = decision.toTaskToolScope(allowEmptyForChat: true);
+      String? ecosystemContext;
+      if (!isPureChatIntent) {
+        final originDirective = AgentToolRegistry.buildOriginDirective(
+          telegramOrigin,
+        );
+        final personaSkillsCtx = _buildEcosystemContext(
+          chosenPersona,
+          query: decision.effectiveQuery,
+          forceSkillIds: decision.candidateSkillIds.toSet(),
+        );
+        ecosystemContext = personaSkillsCtx.isNotEmpty
+            ? '$originDirective\n\n$personaSkillsCtx'
+            : originDirective;
+      }
       final memoryContext = await PersonaMemoryService().buildPromptContext(
         chosenPersona,
         queryText: decision.effectiveQuery,
@@ -1352,15 +1363,18 @@ class TelegramService {
 
       unawaited(sendChatAction(chatId, 'typing'));
       final aiResponse = await _racePreQueue(
-        _aiService.sendMessage(
-          decision.effectiveQuery,
-          persona: chosenPersona,
-          origin: telegramOrigin,
-          systemPromptAppendix: chosenPersona.systemPromptModifier,
-          temperatureOverride: chosenPersona.temperatureOverride,
-          memoryContext: memoryContext,
-          ecosystemContext: ecosystemContext,
-          historyOverride: _telegramConversationHistory,
+        AiService.runWithTaskOptions(
+          toolScope: agentToolScope,
+          body: () => _aiService.sendMessage(
+            decision.effectiveQuery,
+            persona: chosenPersona,
+            origin: telegramOrigin,
+            systemPromptAppendix: chosenPersona.systemPromptModifier,
+            temperatureOverride: chosenPersona.temperatureOverride,
+            memoryContext: memoryContext,
+            ecosystemContext: ecosystemContext,
+            historyOverride: _telegramConversationHistory,
+          ),
         ),
         reqGen,
         preQueueCancel,
@@ -1452,6 +1466,8 @@ class TelegramService {
           persona: chosenPersona,
           taskSource: QueuedTaskSource.telegram,
           originContext: TaskOriginContext.telegram(chatId: chatId),
+          initialToolScope: isPureChatIntent ? null : agentToolScope,
+          candidateSkillIds: decision.candidateSkillIds,
           onDeliverMedia: (att) => _deliverTaskAttachmentToTelegram(chatId, att),
           onQueued: (position) {
             onUiMessage?.call(
@@ -2130,7 +2146,11 @@ class TelegramService {
     return selected;
   }
 
-  String _buildEcosystemContext(AgentPersona persona) {
+  String _buildEcosystemContext(
+    AgentPersona persona, {
+    String query = '',
+    Set<String> forceSkillIds = const <String>{},
+  }) {
     final skills = CustomSkillService().getSkillsByIds(
       persona.assignedSkillIds,
       includeDisabled: false,
@@ -2138,11 +2158,28 @@ class TelegramService {
     );
     if (skills.isEmpty) return '';
 
+    final sliced = query.trim().isNotEmpty
+        ? PromptContextOptimizer.selectRelevantSkills(
+            query,
+            skills,
+            maxFull: PromptContextOptimizer.chatScopedSkillCap,
+            forceIncludeIds: forceSkillIds,
+          )
+        : ScoredCatalogSlice(
+            top: skills.take(PromptContextOptimizer.chatScopedSkillCap).toList(),
+            rest: skills.skip(PromptContextOptimizer.chatScopedSkillCap).toList(),
+          );
     final buf = StringBuffer('ACTIVE PERSONA CUSTOM SKILLS (${persona.name}):\n');
-    for (final s in skills.take(15)) {
-      final triggers =
-          s.triggerKeywords.isNotEmpty ? ' [triggers: ${s.triggerKeywords.take(4).join(', ')}]' : '';
+    for (final s in sliced.top) {
+      final triggers = s.triggerKeywords.isNotEmpty
+          ? ' [triggers: ${s.triggerKeywords.take(4).join(', ')}]'
+          : '';
       buf.writeln('- ${s.name}: ${s.description}$triggers');
+    }
+    if (sliced.rest.isNotEmpty) {
+      buf.writeln(
+        '(+${sliced.rest.length} more skills available via execute_task)',
+      );
     }
     return buf.toString().trim();
   }

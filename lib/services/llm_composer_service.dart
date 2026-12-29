@@ -1,6 +1,8 @@
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'package:flutter/foundation.dart';
 import '../models/agent_persona.dart';
+import '../models/agent_tool.dart';
 import '../models/custom_skill.dart';
 import '../models/mcp_server.dart';
 import '../utils/json_helpers.dart';
@@ -8,6 +10,7 @@ import 'ai_service.dart';
 import 'custom_skill_service.dart';
 import 'mcp_server_service.dart';
 import 'persona_service.dart';
+import 'prompt_context_optimizer.dart';
 import 'task_history_logger.dart';
 
 class DuplicateWarning {
@@ -125,20 +128,42 @@ class LlmComposerService {
     'star',
   };
 
-  static const int _composerMinMaxTokens = 8192;
+  static const int _composerInitialMaxTokens = 4096;
+  static const int _composerEscalateMaxTokens = 8192;
+  static const int _composerStage1MaxTokens = 384;
+  static const Duration _composerIdleTimeout = Duration(seconds: 60);
 
   Future<Map<String, dynamic>> _requestComposerJson({
     required String systemPrompt,
     required String prompt,
+    required String operation,
+    String catalogMode = 'direct',
     double temperature = 0.3,
-  }) {
-    return _aiService.sendStructuredJsonRequest(
-      systemPrompt: systemPrompt,
-      prompt: prompt,
-      minMaxTokens: _composerMinMaxTokens,
-      temperatureOverride: temperature,
-      parseRetries: 1,
-    );
+    bool Function()? isCancelled,
+  }) async {
+    final sw = Stopwatch()..start();
+    try {
+      return await _aiService.sendStructuredJsonRequest(
+        systemPrompt: systemPrompt,
+        prompt: prompt,
+        minMaxTokens: _composerInitialMaxTokens,
+        escalateMaxTokensOnLength: _composerEscalateMaxTokens,
+        temperatureOverride: temperature,
+        parseRetries: 1,
+        maxRetries: 1,
+        stream: true,
+        idleTimeout: _composerIdleTimeout,
+        isCancelled: isCancelled,
+      );
+    } finally {
+      sw.stop();
+      developer.log(
+        'Composer Done [op=$operation, mode=$catalogMode, '
+        'sysChars=${systemPrompt.length}, userChars=${prompt.length}, '
+        'elapsedMs=${sw.elapsedMilliseconds}]',
+        name: 'LlmComposer',
+      );
+    }
   }
 
   static String _truncateText(String text, int maxChars) {
@@ -147,82 +172,357 @@ class LlmComposerService {
     return '${trimmed.substring(0, maxChars)}...';
   }
 
-  Map<String, dynamic> _buildCatalogContext() {
+  List<ResolvedMcpToolTarget> _eligibleComposerMcpTools({
+    AgentPersona? targetPersona,
+  }) {
+    final mcpService = McpServerService();
+    if (!mcpService.mcpEnabled) return const [];
+    final origin = TaskOriginContext.homeChat();
+    if (targetPersona != null) {
+      return mcpService.eligibleTools(persona: targetPersona, origin: origin);
+    }
+    // For global skill/persona creation, respect exposeGlobally (do not leak private servers).
+    return mcpService.eligibleTools(persona: null, origin: origin);
+  }
+
+  Future<
+      ({
+        Map<String, dynamic> catalog,
+        Set<String>? actionCategories,
+        List<String> hydratedMcpNames,
+        String mode,
+      })> _buildAdaptiveCatalogContext({
+    required String query,
+    required bool isRefine,
+    bool isPersonaComposition = false,
+    AgentPersona? targetPersona,
+    Set<String> forceSkillIds = const <String>{},
+    Set<String> forcePersonaIds = const <String>{},
+    Set<String> forceMcpServerSlugs = const <String>{},
+    Set<String> forceMcpToolNames = const <String>{},
+    bool Function()? isCancelled,
+  }) async {
     final skills = _skillService.getAllSkills(includeDisabled: true);
     final personas = _personaService.getAllPersonas();
     final mcpService = McpServerService();
-    final mcpServers = mcpService.mcpEnabled
-        ? mcpService.servers
-            .where((s) => s.isEnabled)
-            .map((s) => {
-                  'id': s.id,
-                  'slug': s.slug,
-                  'name': s.name,
-                  'expose_globally': s.exposeGlobally,
-                  'tools': s.cachedTools
-                      .where((t) => !s.disabledToolNames.contains(t.name))
-                      .take(25)
-                      .map((t) => mcpService.exposedNameFor(s, t.name))
-                      .toList(),
-                })
-            .toList()
-        : const <Map<String, dynamic>>[];
+    final allMcpTools = _eligibleComposerMcpTools(targetPersona: targetPersona);
+    final effectiveMcpCap = mcpService.promptToolCap <
+            PromptContextOptimizer.composerTopMcpTools
+        ? mcpService.promptToolCap
+        : PromptContextOptimizer.composerTopMcpTools;
 
-    return {
-      'existing_skills': skills
+    final estimatedChars = skills.length * 220 +
+        personas.length * 160 +
+        allMcpTools.length * 70;
+    final useTwoStage = !isRefine &&
+        PromptContextOptimizer.shouldUseTwoStageCatalog(
+          skillCount: skills.length,
+          mcpToolCount: allMcpTools.length,
+          estimatedCatalogChars: estimatedChars,
+        );
+
+    Set<String> selectedSkillIds = {...forceSkillIds};
+    Set<String> selectedPersonaIds = {...forcePersonaIds};
+    Set<String> selectedMcpSlugs = {...forceMcpServerSlugs};
+    Set<String>? selectedActionCategories;
+    var stage1Succeeded = false;
+    var mode = isRefine ? 'refine_focused' : 'tier0_compact';
+
+    if (useTwoStage) {
+      final picked = await _selectRelevantCatalogWithLlm(
+        query: query,
+        skills: skills,
+        personas: personas,
+        allMcpTools: allMcpTools,
+        includePersonas: isPersonaComposition,
+        isCancelled: isCancelled,
+      );
+      if (picked != null) {
+        stage1Succeeded = true;
+        selectedSkillIds.addAll(picked.skillIds);
+        selectedPersonaIds.addAll(picked.personaIds);
+        selectedMcpSlugs.addAll(picked.mcpServerSlugs);
+        if (picked.actionCategories.isNotEmpty) {
+          selectedActionCategories = picked.actionCategories;
+        }
+        mode = 'two_stage';
+      }
+    }
+
+    final skillPool = (stage1Succeeded && selectedSkillIds.isNotEmpty)
+        ? skills.where((s) => selectedSkillIds.contains(s.id)).toList()
+        : skills;
+    final skillSlice = PromptContextOptimizer.selectRelevantSkills(
+      query,
+      skillPool,
+      maxFull: PromptContextOptimizer.composerTopSkills,
+      forceIncludeIds: selectedSkillIds,
+    );
+    final personaSlice = isPersonaComposition
+        ? PromptContextOptimizer.selectRelevantPersonas(
+            query,
+            (stage1Succeeded && selectedPersonaIds.isNotEmpty)
+                ? personas
+                    .where((p) => selectedPersonaIds.contains(p.id))
+                    .toList()
+                : personas,
+            maxFull: PromptContextOptimizer.composerTopPersonas,
+            forceIncludeIds: selectedPersonaIds,
+          )
+        : const ScoredCatalogSlice<AgentPersona>(top: [], rest: []);
+
+    final mcpCandidatePool = stage1Succeeded
+        ? allMcpTools
+            .where(
+              (t) =>
+                  selectedMcpSlugs.contains(t.server.slug) ||
+                  forceMcpToolNames.contains(t.exposedName) ||
+                  forceMcpToolNames.contains(t.tool.name),
+            )
+            .toList()
+        : allMcpTools;
+    final hydratedMcpTools = mcpCandidatePool.isEmpty
+        ? const <ResolvedMcpToolTarget>[]
+        : PromptContextOptimizer.selectRelevantMcpTools(
+            query,
+            mcpCandidatePool,
+            maxTools: effectiveMcpCap,
+            forceIncludeSlugs: selectedMcpSlugs,
+            forceIncludeNames: forceMcpToolNames,
+          );
+
+    // Group hydrated MCP tools compactly by server slug.
+    final mcpBySlug = <String, Map<String, dynamic>>{};
+    final hydratedMcpNames = <String>[];
+    for (final target in hydratedMcpTools) {
+      hydratedMcpNames.add(target.exposedName);
+      final bucket = mcpBySlug.putIfAbsent(
+        target.server.slug,
+        () => {
+          'id': target.server.id,
+          'slug': target.server.slug,
+          'name': target.server.name,
+          'tools': <String>[],
+        },
+      );
+      (bucket['tools'] as List<String>).add(target.exposedName);
+    }
+
+    // For refine calls, omit unrelated rest items completely to stay lean.
+    final compactOtherSkills = isRefine
+        ? const <String>[]
+        : (stage1Succeeded ? const <CustomSkill>[] : skillSlice.rest)
+            .take(25)
+            .map((s) => '${s.id}: ${s.name}')
+            .toList();
+    final compactOtherPersonas = (isRefine || !isPersonaComposition)
+        ? const <String>[]
+        : (stage1Succeeded ? const <AgentPersona>[] : personaSlice.rest)
+            .take(15)
+            .map((p) => '${p.id}: ${p.name}')
+            .toList();
+
+    selectedActionCategories ??= _inferComposerActionCategories(
+      query,
+      includeAllIfEmpty: !useTwoStage && allMcpTools.length <= 8,
+    );
+
+    final catalog = <String, dynamic>{
+      'existing_skills': skillSlice.top
           .map((s) => {
                 'id': s.id,
                 'name': s.name,
                 'category': s.category,
-                'description': _truncateText(s.description, 180),
-                'trigger_keywords': s.triggerKeywords,
-                'parameters': s.parameters
-                    .map((p) => {
-                          'name': p.name,
-                          'type': p.type,
-                          'is_required': p.isRequired,
-                          'description': _truncateText(p.description, 100),
-                        })
-                    .toList(),
+                'description': _truncateText(s.description, 140),
+                'trigger_keywords': s.triggerKeywords.take(5).toList(),
+                if (s.parameters.isNotEmpty)
+                  'parameters': s.parameters
+                      .map((p) => {
+                            'name': p.name,
+                            'type': p.type,
+                            'is_required': p.isRequired,
+                            if (p.description.trim().isNotEmpty)
+                              'description': _truncateText(p.description, 80),
+                          })
+                      .toList(),
               })
           .toList(),
-      'existing_personas': personas
-          .map((p) => {
-                'id': p.id,
-                'name': p.name,
-                'description': _truncateText(p.description, 180),
-                'assigned_skill_ids': p.assignedSkillIds,
-                'mcp_scope_mode': p.mcpScopeMode.storageValue,
-                if (p.allowedMcpServerIds != null)
-                  'allowed_mcp_server_ids': p.allowedMcpServerIds,
-              })
-          .toList(),
-      if (mcpServers.isNotEmpty) 'available_mcp_servers': mcpServers,
+      if (compactOtherSkills.isNotEmpty)
+        'other_skills_index': compactOtherSkills,
+      if (isPersonaComposition || personaSlice.top.isNotEmpty)
+        'existing_personas': personaSlice.top
+            .map((p) => {
+                  'id': p.id,
+                  'name': p.name,
+                  'description': _truncateText(p.description, 120),
+                  'assigned_skill_ids': p.assignedSkillIds,
+                  'mcp_scope_mode': p.mcpScopeMode.storageValue,
+                  if (p.allowedMcpServerIds != null)
+                    'allowed_mcp_server_ids': p.allowedMcpServerIds,
+                })
+            .toList(),
+      if (compactOtherPersonas.isNotEmpty)
+        'other_personas_index': compactOtherPersonas,
+      if (mcpBySlug.isNotEmpty)
+        'available_mcp_servers': mcpBySlug.values.toList(),
     };
+
+    return (
+      catalog: catalog,
+      actionCategories: selectedActionCategories,
+      hydratedMcpNames: hydratedMcpNames,
+      mode: mode,
+    );
+  }
+
+  Set<String>? _inferComposerActionCategories(
+    String query, {
+    required bool includeAllIfEmpty,
+  }) {
+    final inferred = PromptContextOptimizer.inferToolCategories(query);
+    if (inferred.isEmpty) {
+      return includeAllIfEmpty ? null : const <String>{};
+    }
+    return inferred;
+  }
+
+  Future<
+      ({
+        Set<String> skillIds,
+        Set<String> personaIds,
+        Set<String> mcpServerSlugs,
+        Set<String> actionCategories,
+      })?> _selectRelevantCatalogWithLlm({
+    required String query,
+    required List<CustomSkill> skills,
+    required List<AgentPersona> personas,
+    required List<ResolvedMcpToolTarget> allMcpTools,
+    required bool includePersonas,
+    bool Function()? isCancelled,
+  }) async {
+    final skillIndex = skills
+        .take(60)
+        .map(PromptContextOptimizer.skillFingerprint)
+        .toList();
+    final personaIndex = includePersonas
+        ? personas.take(30).map(PromptContextOptimizer.personaFingerprint).toList()
+        : const <String>[];
+
+    final mcpBySlug = <String, ({McpServerConfig server, List<McpToolDescriptor> tools})>{};
+    for (final t in allMcpTools) {
+      mcpBySlug
+          .putIfAbsent(
+            t.server.slug,
+            () => (server: t.server, tools: <McpToolDescriptor>[]),
+          )
+          .tools
+          .add(t.tool);
+    }
+    final mcpIndex = mcpBySlug.values
+        .map((b) => PromptContextOptimizer.mcpServerFingerprint(b.server, b.tools))
+        .toList();
+
+    const selectorSystem = '''
+Select ONLY the existing items relevant for duplicate checks, sub-skill reuse, and tool selection.
+Categories: files_media, camera_hardware, device_telemetry, personal_os
+JSON ONLY:
+{
+  "skill_ids": [],
+  "persona_ids": [],
+  "mcp_servers": [],
+  "action_categories": []
+}
+''';
+
+    final promptBuf = StringBuffer()
+      ..writeln('REQUEST: "$query"')
+      ..writeln('SKILLS INDEX:')
+      ..writeln(skillIndex.map((s) => '- $s').join('\n'));
+    if (personaIndex.isNotEmpty) {
+      promptBuf
+        ..writeln('PERSONAS INDEX:')
+        ..writeln(personaIndex.map((p) => '- $p').join('\n'));
+    }
+    if (mcpIndex.isNotEmpty) {
+      promptBuf
+        ..writeln('MCP SERVERS INDEX:')
+        ..writeln(mcpIndex.map((m) => '- $m').join('\n'));
+    }
+
+    try {
+      final decoded = await _aiService.sendStructuredJsonRequest(
+        systemPrompt: selectorSystem,
+        prompt: promptBuf.toString(),
+        minMaxTokens: _composerStage1MaxTokens,
+        temperatureOverride: 0.1,
+        parseRetries: 0,
+        maxRetries: 1,
+        stream: true,
+        idleTimeout: const Duration(seconds: 30),
+        isCancelled: isCancelled,
+      );
+      final knownSkillIds = skills.map((s) => s.id).toSet();
+      final knownPersonaIds = personas.map((p) => p.id).toSet();
+      final knownSlugs = mcpBySlug.keys.toSet();
+      return (
+        skillIds: JsonHelpers.asStringList(decoded['skill_ids'])
+            .where(knownSkillIds.contains)
+            .toSet(),
+        personaIds: JsonHelpers.asStringList(decoded['persona_ids'])
+            .where(knownPersonaIds.contains)
+            .toSet(),
+        mcpServerSlugs: JsonHelpers.asStringList(decoded['mcp_servers'])
+            .map((s) => s.trim().toLowerCase())
+            .where(knownSlugs.contains)
+            .toSet(),
+        actionCategories: JsonHelpers.asStringList(decoded['action_categories'])
+            .map(PromptContextOptimizer.normalizeCategoryKey)
+            .whereType<String>()
+            .toSet(),
+      );
+    } catch (e) {
+      if (isCancelled?.call() == true) rethrow;
+      developer.log(
+        'Composer Stage-1 selector fallback: $e',
+        name: 'LlmComposer',
+      );
+      return null;
+    }
   }
 
   /// Generates a brand-new CustomSkill draft from natural language, aware of
   /// existing skills/personas to warn on duplicates and reuse sub-skills.
   Future<SkillCompositionResult> generateSkillFromDescription(
-    String description,
-  ) async {
-    final catalog = _buildCatalogContext();
+    String description, {
+    bool Function()? isCancelled,
+  }) async {
+    final ctx = await _buildAdaptiveCatalogContext(
+      query: description,
+      isRefine: false,
+      isCancelled: isCancelled,
+    );
     final prompt = '''
 USER REQUEST TO CREATE SKILL:
 "$description"
 
 EXISTING CATALOG:
-${jsonEncode(catalog)}
+${jsonEncode(ctx.catalog)}
 
-Design a complete CustomSkill JSON payload. Check existing_skills carefully:
+Design a complete CustomSkill JSON payload. Check existing_skills (and other_skills_index if present) carefully:
 - If an existing skill already satisfies or closely overlaps this request, list it in "duplicate_warnings" with suggested_action ("reuse" or "enhance").
 - If part of the workflow matches an existing skill, reuse it via a step with "action_type_hint": "use_skill", "referenced_skill_id": "<existing_id>", and optional "parameter_mappings".
 ''';
 
     final decoded = await _requestComposerJson(
-      systemPrompt: _skillComposerSystemPrompt,
+      systemPrompt: _buildSkillComposerSystemPrompt(
+        actionCategories: ctx.actionCategories,
+        mcpActions: ctx.hydratedMcpNames,
+      ),
       prompt: prompt,
+      operation: 'generate_skill',
+      catalogMode: ctx.mode,
       temperature: 0.35,
+      isCancelled: isCancelled,
     );
 
     return parseSkillCompositionResponse(decoded);
@@ -233,8 +533,28 @@ Design a complete CustomSkill JSON payload. Check existing_skills carefully:
     required CustomSkill currentDraft,
     required String refinementInstruction,
     List<ComposerTurn> history = const [],
+    bool Function()? isCancelled,
   }) async {
-    final catalog = _buildCatalogContext();
+    final draftActionHints = currentDraft.steps
+        .map((s) => s.actionTypeHint ?? SkillActionTypes.custom)
+        .toList();
+    final refSkillIds = currentDraft.referencedSkillIds.toSet();
+    final refMcpNames = draftActionHints
+        .where((h) => h.startsWith('mcp__'))
+        .toSet();
+    final query =
+        '${currentDraft.name} ${currentDraft.description} $refinementInstruction';
+    final ctx = await _buildAdaptiveCatalogContext(
+      query: query,
+      isRefine: true,
+      forceSkillIds: refSkillIds,
+      forceMcpToolNames: refMcpNames,
+      isCancelled: isCancelled,
+    );
+    final draftCategories = {
+      ...?ctx.actionCategories,
+      ...PromptContextOptimizer.categoriesForActionHints(draftActionHints),
+    };
     final historyText = history
         .map((t) => '${t.role.toUpperCase()}: ${t.summary}')
         .join('\n');
@@ -249,15 +569,22 @@ $historyText
 USER REFINEMENT INSTRUCTION:
 "$refinementInstruction"
 
-EXISTING CATALOG:
-${jsonEncode(catalog)}
+RELEVANT CATALOG:
+${jsonEncode(ctx.catalog)}
 
 Apply the requested refinement while preserving valid structure, parameters, canonical action_type_hint values, and sub-skill references.
 ''';
 
     final decoded = await _requestComposerJson(
-      systemPrompt: _skillComposerSystemPrompt,
+      systemPrompt: _buildSkillComposerSystemPrompt(
+        actionCategories:
+            draftCategories.isEmpty ? ctx.actionCategories : draftCategories,
+        mcpActions: ctx.hydratedMcpNames,
+      ),
       prompt: prompt,
+      operation: 'refine_skill',
+      catalogMode: ctx.mode,
+      isCancelled: isCancelled,
     );
 
     return parseSkillCompositionResponse(
@@ -274,8 +601,27 @@ Apply the requested refinement while preserving valid structure, parameters, can
     String? instruction,
     bool includeRecentFailures = true,
     List<Map<String, dynamic>>? historyOverride,
+    bool Function()? isCancelled,
   }) async {
-    final catalog = _buildCatalogContext();
+    final existingHints = existingSkill.steps
+        .map((s) => s.actionTypeHint ?? SkillActionTypes.custom)
+        .toList();
+    final refMcpNames = existingHints
+        .where((h) => h.startsWith('mcp__'))
+        .toSet();
+    final query =
+        '${existingSkill.name} ${existingSkill.description} ${instruction ?? ''}';
+    final ctx = await _buildAdaptiveCatalogContext(
+      query: query,
+      isRefine: false,
+      forceSkillIds: {existingSkill.id, ...existingSkill.referencedSkillIds},
+      forceMcpToolNames: refMcpNames,
+      isCancelled: isCancelled,
+    );
+    final mergedCategories = {
+      ...?ctx.actionCategories,
+      ...PromptContextOptimizer.categoriesForActionHints(existingHints),
+    };
     final failureContext = includeRecentFailures
         ? await _loadRelevantFailureTraces(
             matchIds: [existingSkill.id],
@@ -310,14 +656,21 @@ RECENT RELEVANT FAILURES / TRACES (if any):
 ${jsonEncode(failureContext)}
 
 EXISTING CATALOG:
-${jsonEncode(catalog)}
+${jsonEncode(ctx.catalog)}
 
 Return an improved version of this skill in the standard JSON response format, with a clear "rationale" explaining every improvement.
 ''';
 
     final decoded = await _requestComposerJson(
-      systemPrompt: _skillComposerSystemPrompt,
+      systemPrompt: _buildSkillComposerSystemPrompt(
+        actionCategories:
+            mergedCategories.isEmpty ? ctx.actionCategories : mergedCategories,
+        mcpActions: ctx.hydratedMcpNames,
+      ),
       prompt: prompt,
+      operation: 'enhance_skill',
+      catalogMode: ctx.mode,
+      isCancelled: isCancelled,
     );
 
     final draftId =
@@ -335,18 +688,24 @@ Return an improved version of this skill in the standard JSON response format, w
   /// Generates a new AgentPersona from natural language, reusing existing
   /// assignedSkillIds and optionally proposing missing CustomSkill definitions.
   Future<PersonaCompositionResult> generatePersonaFromDescription(
-    String description,
-  ) async {
-    final catalog = _buildCatalogContext();
+    String description, {
+    bool Function()? isCancelled,
+  }) async {
+    final ctx = await _buildAdaptiveCatalogContext(
+      query: description,
+      isRefine: false,
+      isPersonaComposition: true,
+      isCancelled: isCancelled,
+    );
     final prompt = '''
 USER REQUEST TO CREATE PERSONA:
 "$description"
 
 EXISTING CATALOG:
-${jsonEncode(catalog)}
+${jsonEncode(ctx.catalog)}
 
 Design an AgentPersona JSON payload.
-- Reuse matching skill IDs from existing_skills in "assigned_skill_ids".
+- Reuse matching skill IDs from existing_skills (or other_skills_index if present) in "assigned_skill_ids".
 - Check existing_personas for close overlaps and report any in "duplicate_warnings".
 - Only include "proposed_new_skills" if the persona clearly requires capabilities absent from existing_skills.
 ''';
@@ -354,7 +713,10 @@ Design an AgentPersona JSON payload.
     final decoded = await _requestComposerJson(
       systemPrompt: _personaComposerSystemPrompt,
       prompt: prompt,
+      operation: 'generate_persona',
+      catalogMode: ctx.mode,
       temperature: 0.35,
+      isCancelled: isCancelled,
     );
 
     return parsePersonaCompositionResponse(decoded);
@@ -366,8 +728,24 @@ Design an AgentPersona JSON payload.
     required String refinementInstruction,
     List<CustomSkill> currentProposedSkills = const [],
     List<ComposerTurn> history = const [],
+    bool Function()? isCancelled,
   }) async {
-    final catalog = _buildCatalogContext();
+    final query =
+        '${currentDraft.name} ${currentDraft.description} $refinementInstruction';
+    final allowedSlugs = <String>{
+      for (final id in (currentDraft.allowedMcpServerIds ?? const <String>[]))
+        if (McpServerService().getById(id) != null)
+          McpServerService().getById(id)!.slug,
+    };
+    final ctx = await _buildAdaptiveCatalogContext(
+      query: query,
+      isRefine: true,
+      isPersonaComposition: true,
+      targetPersona: currentDraft,
+      forceSkillIds: currentDraft.assignedSkillIds.toSet(),
+      forceMcpServerSlugs: allowedSlugs,
+      isCancelled: isCancelled,
+    );
     final historyText = history
         .map((t) => '${t.role.toUpperCase()}: ${t.summary}')
         .join('\n');
@@ -385,8 +763,8 @@ $historyText
 USER REFINEMENT INSTRUCTION:
 "$refinementInstruction"
 
-EXISTING CATALOG:
-${jsonEncode(catalog)}
+RELEVANT CATALOG:
+${jsonEncode(ctx.catalog)}
 
 Apply the requested refinement cleanly and return the updated JSON response.
 ''';
@@ -394,6 +772,9 @@ Apply the requested refinement cleanly and return the updated JSON response.
     final decoded = await _requestComposerJson(
       systemPrompt: _personaComposerSystemPrompt,
       prompt: prompt,
+      operation: 'refine_persona',
+      catalogMode: ctx.mode,
+      isCancelled: isCancelled,
     );
 
     return parsePersonaCompositionResponse(
@@ -411,8 +792,25 @@ Apply the requested refinement cleanly and return the updated JSON response.
     String? instruction,
     bool includeRecentFailures = true,
     List<Map<String, dynamic>>? historyOverride,
+    bool Function()? isCancelled,
   }) async {
-    final catalog = _buildCatalogContext();
+    final query =
+        '${existingPersona.name} ${existingPersona.description} ${instruction ?? ''}';
+    final allowedSlugs = <String>{
+      for (final id in (existingPersona.allowedMcpServerIds ?? const <String>[]))
+        if (McpServerService().getById(id) != null)
+          McpServerService().getById(id)!.slug,
+    };
+    final ctx = await _buildAdaptiveCatalogContext(
+      query: query,
+      isRefine: false,
+      isPersonaComposition: true,
+      targetPersona: existingPersona,
+      forceSkillIds: existingPersona.assignedSkillIds.toSet(),
+      forcePersonaIds: {existingPersona.id},
+      forceMcpServerSlugs: allowedSlugs,
+      isCancelled: isCancelled,
+    );
     final failureContext = includeRecentFailures
         ? await _loadRelevantFailureTraces(
             matchIds: [existingPersona.id, ...existingPersona.assignedSkillIds],
@@ -436,7 +834,7 @@ RECENT RELEVANT FAILURES / TRACES (if any):
 ${jsonEncode(failureContext)}
 
 EXISTING CATALOG:
-${jsonEncode(catalog)}
+${jsonEncode(ctx.catalog)}
 
 Return an improved version of this persona in the standard JSON response format with a clear "rationale".
 ''';
@@ -444,6 +842,9 @@ Return an improved version of this persona in the standard JSON response format 
     final decoded = await _requestComposerJson(
       systemPrompt: _personaComposerSystemPrompt,
       prompt: prompt,
+      operation: 'enhance_persona',
+      catalogMode: ctx.mode,
+      isCancelled: isCancelled,
     );
 
     final draftId =
@@ -802,8 +1203,20 @@ Return an improved version of this persona in the standard JSON response format 
     }
   }
 
-  static const String _skillComposerSystemPrompt = '''
-You are PrivateAgent's Skill Architect. Design deterministic, safe Android UI automation skills.
+  static String _buildSkillComposerSystemPrompt({
+    Set<String>? actionCategories,
+    List<String> mcpActions = const [],
+  }) {
+    final allowedHints = PromptContextOptimizer.actionHintsForCategories(
+      categoryKeys: actionCategories,
+      extraMcpActions: mcpActions,
+    );
+    final mcpMetaLine = mcpActions.isNotEmpty
+        ? '\n- MCP tools (preferred over UI tapping when relevant): ${McpServerService.mcpListResourcesTool}, ${McpServerService.mcpReadResourceTool}, ${McpServerService.mcpListPromptsTool}, ${McpServerService.mcpGetPromptTool}, plus listed mcp__* tools.'
+        : '';
+
+    return '''
+You are PrivateAgent's Skill Architect. Design deterministic, safe Android automation skills.
 
 STRICT RESPONSE FORMAT (JSON ONLY, NO MARKDOWN):
 {
@@ -815,51 +1228,40 @@ STRICT RESPONSE FORMAT (JSON ONLY, NO MARKDOWN):
     "category": "General|Messaging|Media|Finance|System|Social|Utility",
     "trigger_keywords": ["keyword1", "keyword2"],
     "parameters": [
-      {
-        "name": "snake_case_param",
-        "description": "Extraction hint for intent router",
-        "type": "string|number|boolean",
-        "is_required": true,
-        "default_value": null
-      }
+      {"name": "snake_case_param", "description": "Extraction hint", "type": "string|number|boolean", "is_required": true, "default_value": null}
     ],
     "steps": [
       {
         "step_number": 1,
-        "instruction": "Clear action instruction with optional {param} placeholders",
+        "instruction": "Clear step instruction with optional {param} placeholders",
         "target_app_package": "com.example.app or null",
         "expected_element_hint": "Visible text/button hint or null",
-        "action_type_hint": "open_app|click_text|click_at|type_text|press_enter|scroll|swipe|press_back|press_home|wait|take_photo|record_audio|toggle_flashlight|take_screenshot|list_files|read_file|write_file|delete_file|query_media|deliver_media|get_device_status|get_location|clipboard_read|clipboard_write|read_notifications|read_sms|read_call_log|list_installed_apps|search_contact|create_contact|set_volume|set_brightness|set_alarm|set_timer|toggle_wifi|toggle_bluetooth|set_ringer_mode|set_dnd|run_adb_command|use_skill|custom",
+        "action_type_hint": "<canonical_value_below>",
         "requires_confirmation": false,
         "confirmation_message": "Confirm action with {param}? or null",
-        "referenced_skill_id": "optional_existing_skill_id_when_action_is_use_skill",
+        "referenced_skill_id": "optional_existing_skill_id_for_use_skill",
         "parameter_mappings": {"child_param": "{parent_param}"}
       }
     ]
   },
-  "rationale": "Brief explanation of design decisions or improvements made",
+  "rationale": "Brief explanation of design decisions or improvements",
   "duplicate_warnings": [
-    {
-      "entity_type": "skill",
-      "existing_id": "matched_existing_id",
-      "existing_name": "Matched Name",
-      "reason": "Why it overlaps",
-      "suggested_action": "reuse|enhance"
-    }
+    {"entity_type": "skill", "existing_id": "matched_id", "existing_name": "Name", "reason": "Why it overlaps", "suggested_action": "reuse|enhance"}
   ],
-  "suggested_test_prompts": [
-    "Sample user request 1",
-    "Sample user request 2"
-  ]
+  "suggested_test_prompts": ["Sample user request 1", "Sample user request 2"]
 }
 
+CANONICAL action_type_hint VALUES (use ONLY these):
+${allowedHints.join('|')}$mcpMetaLine
+
 RULES:
-1. NEVER invent non-canonical action_type_hint values. Use ONLY canonical values: UI actions (open_app, click_text, click_at, type_text, press_enter, scroll, swipe, press_back, press_home, wait), native tools (take_photo, record_audio, toggle_flashlight, take_screenshot, list_files, read_file, write_file, delete_file, query_media, deliver_media, get_device_status, get_location, clipboard_read, clipboard_write, read_notifications, read_sms, read_call_log, list_installed_apps, search_contact, create_contact, set_volume, set_brightness, set_alarm, set_timer, toggle_wifi, toggle_bluetooth, set_ringer_mode, set_dnd, run_adb_command), MCP tools explicitly listed in available_mcp_servers (mcp__<server_slug>__<tool_name>, mcp_list_resources, mcp_read_resource, mcp_list_prompts, mcp_get_prompt), or composition (use_skill, custom). Prefer native or MCP tools over brittle UI tapping whenever available.
+1. Prefer native or MCP tools over brittle UI tapping whenever available.
 2. Reuse existing skills with "use_skill" + "referenced_skill_id" whenever a sub-task is already covered in existing_skills.
-3. Keep "requires_confirmation": false by default on all steps; set "requires_confirmation": true ONLY when the user explicitly requests a confirmation checkpoint or an existing skill being enhanced already enables it.
+3. Keep "requires_confirmation": false by default on all steps; set true ONLY if the user explicitly requests confirmation or an enhanced skill already enables it.
 4. Parameterize user-specific inputs with {variable_name} placeholders matching declared parameters.
 5. Output ONE strictly valid JSON object only (no markdown fences, no commentary, no trailing commas or extra "}" braces). Always close "[" arrays before "}".
 ''';
+  }
 
   static const String _personaComposerSystemPrompt = '''
 You are PrivateAgent's Persona Architect. Design specialized Android agent personas scoped to the minimal necessary skill set.

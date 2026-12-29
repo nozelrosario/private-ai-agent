@@ -4,6 +4,7 @@ import '../models/custom_skill.dart';
 import 'ai_service.dart';
 import 'custom_skill_service.dart';
 import 'persona_service.dart';
+import 'prompt_context_optimizer.dart';
 
 class SkillRoutingDiagnostic {
   final List<String> offeredSkillIds;
@@ -159,10 +160,14 @@ class SkillRouterService {
 
   /// Evaluates [userGoal] against an explicit [availableSkills] list.
   /// Used both for live routing and isolated Dry-Run / Sandbox simulations.
+  /// When [candidateSkillIds] is supplied from Stage-1 triage or when the skill
+  /// catalog exceeds [PromptContextOptimizer.routerSkillPrefilterThreshold],
+  /// pre-filters locally before invoking the LLM router.
   Future<SkillMatchResult?> routeTaskWithSkills(
     String userGoal,
     List<CustomSkill> availableSkills, {
     double? temperatureOverride,
+    List<String>? candidateSkillIds,
     void Function(SkillRoutingDiagnostic diagnostic)? onDiagnostic,
   }) async {
     if (availableSkills.isEmpty) {
@@ -177,13 +182,39 @@ class SkillRouterService {
     }
 
     // Prioritize user-created skills before built-in system templates
-    final orderedSkills = orderSkills(availableSkills);
-    final offeredIds = orderedSkills.map((s) => s.id).toList();
-    final offeredNames = orderedSkills.map((s) => s.name).toList();
+    var orderedSkills = orderSkills(availableSkills);
+
+    // Narrow by Stage-1 triage candidates if provided and valid
+    if (candidateSkillIds != null && candidateSkillIds.isNotEmpty) {
+      final candidateSet = candidateSkillIds.toSet();
+      final narrowed =
+          orderedSkills.where((s) => candidateSet.contains(s.id)).toList();
+      if (narrowed.isNotEmpty) {
+        orderedSkills = narrowed;
+      }
+    }
 
     // Fast-path keyword check for deterministic fallback if LLM fails
     final CustomSkill? keywordCandidate =
         findKeywordCandidate(userGoal, orderedSkills);
+
+    // Pre-filter large skill lists deterministically to bound router prompt size
+    if (orderedSkills.length >
+        PromptContextOptimizer.routerSkillPrefilterThreshold) {
+      final forceIds = <String>{
+        if (keywordCandidate != null) keywordCandidate.id,
+      };
+      final sliced = PromptContextOptimizer.selectRelevantSkills(
+        userGoal,
+        orderedSkills,
+        maxFull: PromptContextOptimizer.routerSkillPrefilterThreshold,
+        forceIncludeIds: forceIds,
+      );
+      orderedSkills = orderSkills(sliced.top);
+    }
+
+    final offeredIds = orderedSkills.map((s) => s.id).toList();
+    final offeredNames = orderedSkills.map((s) => s.name).toList();
 
     final skillsSchema = orderedSkills
         .map((s) => {
@@ -240,8 +271,10 @@ Which skill should handle this, and what are the extracted parameters?
       parsed = await _aiService.sendStructuredJsonRequest(
         systemPrompt: systemPrompt,
         prompt: prompt,
-        minMaxTokens: 1024,
+        minMaxTokens: 768,
         temperatureOverride: temperatureOverride ?? 0.2,
+        maxRetries: 1,
+        stream: true,
       );
       routerStopwatch.stop();
 

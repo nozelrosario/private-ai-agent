@@ -11,6 +11,7 @@ import '../models/agent_tool.dart';
 import '../models/mcp_server.dart';
 import 'mcp_auth_provider.dart';
 import 'mcp_client_service.dart';
+import 'prompt_context_optimizer.dart';
 
 class ResolvedMcpToolTarget {
   final McpServerConfig server;
@@ -82,6 +83,7 @@ class McpServerService {
   final Map<String, ({String serverId, String rawToolName})> _exposedToTarget =
       {};
   final Map<String, String> _targetToExposed = {};
+  final Map<String, String> _serverFingerprintCache = {};
   final Map<String, Set<McpCancelToken>> _activeTokensByServer = {};
 
   bool _initialized = false;
@@ -755,6 +757,7 @@ class McpServerService {
   void _rebuildToolMapping() {
     _exposedToTarget.clear();
     _targetToExposed.clear();
+    _serverFingerprintCache.clear();
 
     for (final server in _servers) {
       final usedInServer = <String>{};
@@ -771,7 +774,38 @@ class McpServerService {
         );
         _targetToExposed['${server.id}\n${tool.name}'] = exposed;
       }
+      final enabledTools = server.cachedTools
+          .where((t) => !server.disabledToolNames.contains(t.name))
+          .toList(growable: false);
+      _serverFingerprintCache[server.id] =
+          PromptContextOptimizer.mcpServerFingerprint(server, enabledTools);
     }
+  }
+
+  /// Returns a cached one-line capability fingerprint for [server].
+  /// When [persona] and [origin] are provided, scopes the fingerprint strictly
+  /// to eligible tools for that context.
+  String getServerCapabilityFingerprint(
+    McpServerConfig server, {
+    AgentPersona? persona,
+    TaskOriginContext? origin,
+  }) {
+    if (persona == null && origin == null) {
+      return _serverFingerprintCache[server.id] ??
+          PromptContextOptimizer.mcpServerFingerprint(
+            server,
+            server.cachedTools
+                .where((t) => !server.disabledToolNames.contains(t.name))
+                .toList(growable: false),
+          );
+    }
+    final effOrigin = origin ?? TaskOriginContext.homeChat();
+    final filtered = eligibleTools(persona: persona, origin: effOrigin)
+        .where((t) => t.server.id == server.id)
+        .map((t) => t.tool)
+        .toList(growable: false);
+    if (filtered.isEmpty) return '';
+    return PromptContextOptimizer.mcpServerFingerprint(server, filtered);
   }
 
   String exposedNameFor(McpServerConfig server, String rawToolName) {

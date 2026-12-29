@@ -12,12 +12,24 @@ import 'agent_tool_registry.dart';
 import 'mcp_auth_provider.dart';
 import 'mcp_client_service.dart';
 import 'model_catalog_service.dart';
+import 'prompt_context_optimizer.dart';
 
 class AiResponse {
   final String content;
   final int totalTokens;
   final String? finishReason;
-  AiResponse(this.content, this.totalTokens, {this.finishReason});
+  final int? promptTokens;
+  final int? completionTokens;
+  final int? durationMs;
+
+  AiResponse(
+    this.content,
+    this.totalTokens, {
+    this.finishReason,
+    this.promptTokens,
+    this.completionTokens,
+    this.durationMs,
+  });
 }
 
 class _NonRetryableApiException implements Exception {
@@ -25,6 +37,10 @@ class _NonRetryableApiException implements Exception {
   const _NonRetryableApiException(this.message);
   @override
   String toString() => message;
+}
+
+class _StreamUnsupportedFallback implements Exception {
+  const _StreamUnsupportedFallback();
 }
 
 class _ThinkStreamFilter {
@@ -1090,20 +1106,38 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     TaskOriginContext? origin,
     String? memoryContext,
     String? ecosystemContext,
+    TaskToolScope? toolScope,
   }) {
     final buf = StringBuffer(basePrompt);
     if (basePrompt == _systemPrompt) {
-      final registry = AgentToolRegistry();
-      buf.write(
-        '\n\nEXTENDED SINGLE-STEP TOOLS (also available inside execute_task):\n'
-        '${registry.buildSingleStepToolsPrompt()}',
-      );
-      final mcpSection = registry.buildAgentModeMcpSection(
-        persona: persona,
-        origin: origin,
-      );
-      if (mcpSection.isNotEmpty) {
-        buf.write('\n\n$mcpSection');
+      if (toolScope != null &&
+          !toolScope.includeNativeTools &&
+          !toolScope.includeMcpTools) {
+        buf.write(
+          '\n\nTOOL SHORTCUT NOTE: Answer conversationally unless this request '
+          'clearly needs device actions, files, screen UI, or external MCP tools; '
+          'in that case respond with '
+          '{"action": "execute_task", "params": {"goal": "<request>"}, "response": "Working on it..."}.',
+        );
+      } else {
+        final registry = AgentToolRegistry();
+        final singleStepTools = registry.buildSingleStepToolsPrompt(
+          scope: toolScope,
+        );
+        if (singleStepTools.isNotEmpty) {
+          buf.write(
+            '\n\nEXTENDED SINGLE-STEP TOOLS (also available inside execute_task):\n'
+            '$singleStepTools',
+          );
+        }
+        final mcpSection = registry.buildAgentModeMcpSection(
+          persona: persona,
+          origin: origin,
+          scope: toolScope,
+        );
+        if (mcpSection.isNotEmpty) {
+          buf.write('\n\n$mcpSection');
+        }
       }
     }
     if (appendix != null && appendix.trim().isNotEmpty) {
@@ -1125,6 +1159,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     String? appendix,
     String? memoryContext,
     String? ecosystemContext,
+    TaskToolScope? toolScope,
   }) {
     return _composeSystemPrompt(
       _systemPrompt,
@@ -1133,6 +1168,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
       origin: origin,
       memoryContext: memoryContext,
       ecosystemContext: ecosystemContext,
+      toolScope: toolScope,
     );
   }
 
@@ -1187,6 +1223,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
       throw Exception('API Key is not configured. Please go to Settings.');
     }
 
+    final toolScope = Zone.current[_toolScopeZoneKey] as TaskToolScope?;
     final activeHistory = historyOverride ?? _conversationHistory;
     activeHistory.add({'role': 'user', 'content': message});
     var addedUserTurn = true;
@@ -1200,6 +1237,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         origin: origin,
         memoryContext: memoryContext,
         ecosystemContext: ecosystemContext,
+        toolScope: toolScope,
       );
       final historyWindow = activeHistory.length > 20
           ? activeHistory.sublist(activeHistory.length - 20)
@@ -1319,6 +1357,31 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     double? temperatureOverride,
     String? memoryContext,
     String? ecosystemContext,
+  }) {
+    final toolScope = Zone.current[_toolScopeZoneKey] as TaskToolScope?;
+    return _sendMessageStreamInternal(
+      message,
+      isAgentMode: isAgentMode,
+      persona: persona,
+      origin: origin,
+      systemPromptAppendix: systemPromptAppendix,
+      temperatureOverride: temperatureOverride,
+      memoryContext: memoryContext,
+      ecosystemContext: ecosystemContext,
+      toolScope: toolScope,
+    );
+  }
+
+  Stream<String> _sendMessageStreamInternal(
+    String message, {
+    bool isAgentMode = true,
+    AgentPersona? persona,
+    TaskOriginContext? origin,
+    String? systemPromptAppendix,
+    double? temperatureOverride,
+    String? memoryContext,
+    String? ecosystemContext,
+    TaskToolScope? toolScope,
   }) async* {
     if (_apiKey == null || _apiKey!.isEmpty) {
       throw Exception('API Key is not configured. Please go to Settings.');
@@ -1337,6 +1400,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         origin: origin,
         memoryContext: memoryContext,
         ecosystemContext: ecosystemContext,
+        toolScope: toolScope,
       );
       final historyWindow = _conversationHistory.length > 20
           ? _conversationHistory.sublist(_conversationHistory.length - 20)
@@ -1483,6 +1547,11 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
 
   static const Object _cancelCheckZoneKey = #privateAgentAiCancelCheck;
   static const Object _maxRetriesZoneKey = #privateAgentAiMaxRetries;
+  static const Object _streamTaskZoneKey = #privateAgentAiStreamTask;
+  static const Object _taskIdleTimeoutZoneKey = #privateAgentAiTaskIdleTimeout;
+  static const Object _taskConnectTimeoutZoneKey =
+      #privateAgentAiTaskConnectTimeout;
+  static const Object _toolScopeZoneKey = #privateAgentAiToolScope;
 
   /// Runs [body] with a cancellation predicate visible to [sendTaskMessage]
   /// retry loops without altering subclass method signatures.
@@ -1490,7 +1559,38 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     bool Function() isCancelled,
     R Function() body,
   ) {
-    return runZoned(body, zoneValues: {_cancelCheckZoneKey: isCancelled});
+    return runWithTaskOptions(isCancelled: isCancelled, body: body);
+  }
+
+  /// Runs [body] with per-call request overrides (streaming, retry count,
+  /// idle/connect timeouts, tool scope, and chained cancellation) without
+  /// altering [sendMessage]/[sendMessageStream]/[sendTaskMessage] subclass signatures.
+  static R runWithTaskOptions<R>({
+    bool? stream,
+    int? maxRetries,
+    Duration? idleTimeout,
+    Duration? connectTimeout,
+    TaskToolScope? toolScope,
+    bool Function()? isCancelled,
+    required R Function() body,
+  }) {
+    final values = <Object, Object?>{};
+    if (stream != null) values[_streamTaskZoneKey] = stream;
+    if (maxRetries != null) values[_maxRetriesZoneKey] = maxRetries;
+    if (idleTimeout != null) values[_taskIdleTimeoutZoneKey] = idleTimeout;
+    if (connectTimeout != null) {
+      values[_taskConnectTimeoutZoneKey] = connectTimeout;
+    }
+    if (toolScope != null) values[_toolScopeZoneKey] = toolScope;
+    if (isCancelled != null) {
+      final parentCheck =
+          Zone.current[_cancelCheckZoneKey] as bool Function()?;
+      values[_cancelCheckZoneKey] = parentCheck == null
+          ? isCancelled
+          : () => parentCheck() || isCancelled();
+    }
+    if (values.isEmpty) return body();
+    return runZoned(body, zoneValues: values);
   }
 
   /// Send a stateless task execution or generation message.
@@ -1508,12 +1608,23 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         Zone.current[_cancelCheckZoneKey] as bool Function()?;
     final int maxRetries =
         (Zone.current[_maxRetriesZoneKey] as int?) ?? 4;
+    var streamEnabled =
+        (Zone.current[_streamTaskZoneKey] as bool?) ?? false;
+    final idleTimeout =
+        (Zone.current[_taskIdleTimeoutZoneKey] as Duration?) ??
+            const Duration(seconds: 60);
+    final connectTimeout =
+        (Zone.current[_taskConnectTimeoutZoneKey] as Duration?) ??
+            const Duration(seconds: 60);
+    final promptChars =
+        (_useSystemPrompt ? systemPrompt.length : 0) + prompt.length;
     int currentTry = 0;
 
     while (true) {
       if (isCancelled?.call() == true) {
         throw Exception('Task cancelled by user.');
       }
+      final attemptSw = Stopwatch()..start();
       try {
         currentTry++;
         final messages = [
@@ -1522,89 +1633,74 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         ];
 
         final requestUrl = _resolveCompletionsUrl();
+        final resolvedTokens = _resolveMaxTokens(minMaxTokens);
         if (_enableVerbosePromptTrace) {
           developer.log(
-            'Task AI Request [model=$_model, systemEnabled=$_useSystemPrompt]:\n'
+            'Task AI Request [model=$_model, stream=$streamEnabled, '
+            'systemEnabled=$_useSystemPrompt, promptChars=$promptChars, '
+            'maxTokens=$resolvedTokens]:\n'
             '--- SYSTEM ---\n$systemPrompt\n--- USER ---\n$prompt',
             name: 'AiService',
           );
         }
-        final client = _httpClientFactory();
-        http.Response response;
-        try {
-          response = await client
-              .post(
-                Uri.parse(requestUrl),
-                headers: {
-                  'Content-Type': 'application/json',
-                  'Authorization': 'Bearer $_apiKey',
-                  'HTTP-Referer': 'https://github.com/nozelrosario/private-ai-agent',
-                  'X-Title': 'PrivateAgent',
-                },
-                body: jsonEncode({
-                  'model': _model,
-                  'messages': messages,
-                  'temperature': temperatureOverride ?? _temperature,
-                  'max_tokens': _resolveMaxTokens(minMaxTokens),
-                }),
-              )
-              .timeout(const Duration(seconds: 60));
-        } finally {
-          client.close();
-        }
 
-        final responseBody = utf8.decode(response.bodyBytes, allowMalformed: true);
-        if (response.statusCode != 200) {
-          final errorMessage = _extractAndScrubHttpError(responseBody);
-          final formatted = 'API error (${response.statusCode}): $errorMessage';
-          final isNonRetryable = response.statusCode >= 400 &&
-              response.statusCode < 500 &&
-              response.statusCode != 408 &&
-              response.statusCode != 429;
-          if (isNonRetryable) {
-            throw _NonRetryableApiException(formatted);
+        AiResponse parsedResponse;
+        if (streamEnabled) {
+          try {
+            parsedResponse = await _executeStreamingTaskAttempt(
+              requestUrl: requestUrl,
+              messages: messages,
+              temperature: temperatureOverride ?? _temperature,
+              maxTokens: resolvedTokens,
+              connectTimeout: connectTimeout,
+              idleTimeout: idleTimeout,
+              isCancelled: isCancelled,
+              attemptSw: attemptSw,
+            );
+          } on _StreamUnsupportedFallback {
+            streamEnabled = false;
+            parsedResponse = await _executeNonStreamingTaskAttempt(
+              requestUrl: requestUrl,
+              messages: messages,
+              temperature: temperatureOverride ?? _temperature,
+              maxTokens: resolvedTokens,
+              timeout: idleTimeout,
+              attemptSw: attemptSw,
+            );
           }
-          throw Exception(formatted);
-        }
-
-        final data = jsonDecode(responseBody);
-        if (data is! Map<String, dynamic> || !data.containsKey('choices')) {
-          throw Exception('Unexpected API response format: $data');
-        }
-        final choices = data['choices'] as List;
-        if (choices.isEmpty || choices[0] is! Map) {
-          throw Exception('Unexpected API choices format: $data');
-        }
-        final firstChoice = choices[0] as Map;
-        final message = firstChoice['message'];
-        final finishReason = firstChoice['finish_reason']?.toString();
-        String content = message is Map
-            ? (message['content']?.toString() ?? '')
-            : '';
-
-        content = _stripThinkingBlocks(content);
-
-        if (content.trim().isEmpty) {
-          throw Exception(
-            finishReason == 'length'
-                ? 'API exhausted its token limit during reasoning before answering. Try again or increase Max Output Tokens in Settings.'
-                : 'API returned an empty response. This may be due to strict rate limits or safety filters.',
+        } else {
+          parsedResponse = await _executeNonStreamingTaskAttempt(
+            requestUrl: requestUrl,
+            messages: messages,
+            temperature: temperatureOverride ?? _temperature,
+            maxTokens: resolvedTokens,
+            timeout: idleTimeout,
+            attemptSw: attemptSw,
           );
         }
 
-        int tokens = 0;
-        final usage = data['usage'];
-        if (usage is Map && usage['total_tokens'] is num) {
-          tokens = (usage['total_tokens'] as num).toInt();
-        }
+        attemptSw.stop();
+        developer.log(
+          'Task AI Done [model=$_model, stream=$streamEnabled, '
+          'promptChars=$promptChars, '
+          'promptTokens=${parsedResponse.promptTokens ?? "?"}, '
+          'completionTokens=${parsedResponse.completionTokens ?? "?"}, '
+          'totalTokens=${parsedResponse.totalTokens}, '
+          'finish=${parsedResponse.finishReason ?? "unknown"}, '
+          'elapsedMs=${parsedResponse.durationMs ?? attemptSw.elapsedMilliseconds}]',
+          name: 'AiService',
+        );
         if (_enableVerbosePromptTrace) {
           developer.log(
-            'Task AI Response [tokens=$tokens, finish=${finishReason ?? "unknown"}]:\n$content',
+            'Task AI Response [tokens=${parsedResponse.totalTokens}, '
+            'finish=${parsedResponse.finishReason ?? "unknown"}]:\n'
+            '${parsedResponse.content}',
             name: 'AiService',
           );
         }
-        return AiResponse(content, tokens, finishReason: finishReason);
+        return parsedResponse;
       } catch (e) {
+        attemptSw.stop();
         if (isCancelled?.call() == true) {
           rethrow;
         }
@@ -1621,7 +1717,9 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         }
         int delaySeconds = 3 * currentTry;
         developer.log(
-          'API call failed (${_scrubSecret(e.toString())}), retrying $currentTry/$maxRetries in $delaySeconds seconds...',
+          'API call failed [stream=$streamEnabled, promptChars=$promptChars, '
+          'elapsedMs=${attemptSw.elapsedMilliseconds}] '
+          '(${_scrubSecret(e.toString())}), retrying $currentTry/$maxRetries in $delaySeconds seconds...',
           name: 'PrivateAgent',
         );
         for (int s = 0; s < delaySeconds * 4; s++) {
@@ -1634,25 +1732,300 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     }
   }
 
+  Future<AiResponse> _executeNonStreamingTaskAttempt({
+    required String requestUrl,
+    required List<Map<String, String>> messages,
+    required double temperature,
+    required int maxTokens,
+    required Duration timeout,
+    required Stopwatch attemptSw,
+  }) async {
+    final client = _httpClientFactory();
+    http.Response response;
+    try {
+      response = await client
+          .post(
+            Uri.parse(requestUrl),
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $_apiKey',
+              'HTTP-Referer': 'https://github.com/nozelrosario/private-ai-agent',
+              'X-Title': 'PrivateAgent',
+            },
+            body: jsonEncode({
+              'model': _model,
+              'messages': messages,
+              'temperature': temperature,
+              'max_tokens': maxTokens,
+            }),
+          )
+          .timeout(timeout);
+    } finally {
+      client.close();
+    }
+
+    final responseBody = utf8.decode(response.bodyBytes, allowMalformed: true);
+    return _parseOpenAiCompletionBody(
+      statusCode: response.statusCode,
+      responseBody: responseBody,
+      elapsedMs: attemptSw.elapsedMilliseconds,
+    );
+  }
+
+  Future<AiResponse> _executeStreamingTaskAttempt({
+    required String requestUrl,
+    required List<Map<String, String>> messages,
+    required double temperature,
+    required int maxTokens,
+    required Duration connectTimeout,
+    required Duration idleTimeout,
+    required bool Function()? isCancelled,
+    required Stopwatch attemptSw,
+  }) async {
+    final client = _httpClientFactory();
+    try {
+      final request = http.Request('POST', Uri.parse(requestUrl));
+      request.headers.addAll({
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer $_apiKey',
+        'HTTP-Referer': 'https://github.com/nozelrosario/private-ai-agent',
+        'X-Title': 'PrivateAgent',
+      });
+      request.body = jsonEncode({
+        'model': _model,
+        'messages': messages,
+        'temperature': temperature,
+        'max_tokens': maxTokens,
+        'stream': true,
+      });
+
+      final response = await client.send(request).timeout(connectTimeout);
+      if (response.statusCode != 200) {
+        final body = await response.stream.bytesToString().timeout(idleTimeout);
+        final errorMessage = _extractAndScrubHttpError(body);
+        if (response.statusCode == 400 &&
+            errorMessage.toLowerCase().contains('stream')) {
+          throw const _StreamUnsupportedFallback();
+        }
+        final formatted = 'API error (${response.statusCode}): $errorMessage';
+        final isNonRetryable = response.statusCode >= 400 &&
+            response.statusCode < 500 &&
+            response.statusCode != 408 &&
+            response.statusCode != 429;
+        if (isNonRetryable) {
+          throw _NonRetryableApiException(formatted);
+        }
+        throw Exception(formatted);
+      }
+
+      final contentType = (response.headers['content-type'] ?? '').toLowerCase();
+      if (!contentType.contains('text/event-stream')) {
+        final body = await response.stream.bytesToString().timeout(idleTimeout);
+        return _parseOpenAiCompletionBody(
+          statusCode: response.statusCode,
+          responseBody: body,
+          elapsedMs: attemptSw.elapsedMilliseconds,
+        );
+      }
+
+      final contentBuf = StringBuffer();
+      String? lastFinishReason;
+      int totalTokens = 0;
+      int? promptTokens;
+      int? completionTokens;
+      int reasoningChunks = 0;
+
+      await for (final evt in parseSseByteStream(response.stream).timeout(idleTimeout)) {
+        if (isCancelled?.call() == true) {
+          throw Exception('Task cancelled by user.');
+        }
+        final dataStr = evt.data.trim();
+        if (dataStr.isEmpty) continue;
+        if (dataStr == '[DONE]') break;
+
+        final dynamic json;
+        try {
+          json = jsonDecode(dataStr);
+        } on FormatException {
+          continue;
+        }
+        if (json is! Map) continue;
+        if (json['error'] != null) {
+          final errText = _extractAndScrubHttpError(dataStr);
+          throw Exception('API error: $errText');
+        }
+
+        final usage = json['usage'];
+        if (usage is Map) {
+          if (usage['prompt_tokens'] is num) {
+            promptTokens = (usage['prompt_tokens'] as num).toInt();
+          }
+          if (usage['completion_tokens'] is num) {
+            completionTokens = (usage['completion_tokens'] as num).toInt();
+          }
+          if (usage['total_tokens'] is num) {
+            totalTokens = (usage['total_tokens'] as num).toInt();
+          }
+        }
+
+        if (json['choices'] is! List) continue;
+        final choices = json['choices'] as List;
+        if (choices.isEmpty || choices[0] is! Map) continue;
+        final choice = choices[0] as Map;
+        final rawDelta = choice['delta'];
+        final delta = rawDelta is Map ? rawDelta : const {};
+
+        if (delta['reasoning'] != null || delta['reasoning_content'] != null) {
+          reasoningChunks++;
+        }
+        final rawContent = delta['content'];
+        if (rawContent is String && rawContent.isNotEmpty) {
+          contentBuf.write(rawContent);
+        }
+        final finishReason = choice['finish_reason']?.toString();
+        if (finishReason != null && finishReason.isNotEmpty) {
+          lastFinishReason = finishReason;
+        }
+      }
+
+      if (isCancelled?.call() == true) {
+        throw Exception('Task cancelled by user.');
+      }
+
+      final content = _stripThinkingBlocks(contentBuf.toString());
+      if (content.trim().isEmpty) {
+        throw Exception(
+          lastFinishReason == 'length'
+              ? 'API exhausted its token limit during reasoning before answering. Try again or increase Max Output Tokens in Settings.'
+              : 'API returned an empty response. This may be due to strict rate limits or safety filters.',
+        );
+      }
+
+      if (totalTokens == 0 && (promptTokens != null || completionTokens != null)) {
+        totalTokens = (promptTokens ?? 0) + (completionTokens ?? 0);
+      }
+      if (reasoningChunks > 0) {
+        developer.log(
+          'Task AI Stream reasoningChunks=$reasoningChunks',
+          name: 'AiService',
+        );
+      }
+
+      return AiResponse(
+        content,
+        totalTokens,
+        finishReason: lastFinishReason,
+        promptTokens: promptTokens,
+        completionTokens: completionTokens,
+        durationMs: attemptSw.elapsedMilliseconds,
+      );
+    } finally {
+      client.close();
+    }
+  }
+
+  AiResponse _parseOpenAiCompletionBody({
+    required int statusCode,
+    required String responseBody,
+    required int elapsedMs,
+  }) {
+    if (statusCode != 200) {
+      final errorMessage = _extractAndScrubHttpError(responseBody);
+      final formatted = 'API error ($statusCode): $errorMessage';
+      final isNonRetryable = statusCode >= 400 &&
+          statusCode < 500 &&
+          statusCode != 408 &&
+          statusCode != 429;
+      if (isNonRetryable) {
+        throw _NonRetryableApiException(formatted);
+      }
+      throw Exception(formatted);
+    }
+
+    final data = jsonDecode(responseBody);
+    if (data is! Map<String, dynamic> || !data.containsKey('choices')) {
+      throw Exception('Unexpected API response format: $data');
+    }
+    final choices = data['choices'] as List;
+    if (choices.isEmpty || choices[0] is! Map) {
+      throw Exception('Unexpected API choices format: $data');
+    }
+    final firstChoice = choices[0] as Map;
+    final message = firstChoice['message'];
+    final finishReason = firstChoice['finish_reason']?.toString();
+    String content =
+        message is Map ? (message['content']?.toString() ?? '') : '';
+
+    content = _stripThinkingBlocks(content);
+
+    if (content.trim().isEmpty) {
+      throw Exception(
+        finishReason == 'length'
+            ? 'API exhausted its token limit during reasoning before answering. Try again or increase Max Output Tokens in Settings.'
+            : 'API returned an empty response. This may be due to strict rate limits or safety filters.',
+      );
+    }
+
+    int tokens = 0;
+    int? promptTokens;
+    int? completionTokens;
+    final usage = data['usage'];
+    if (usage is Map) {
+      if (usage['prompt_tokens'] is num) {
+        promptTokens = (usage['prompt_tokens'] as num).toInt();
+      }
+      if (usage['completion_tokens'] is num) {
+        completionTokens = (usage['completion_tokens'] as num).toInt();
+      }
+      if (usage['total_tokens'] is num) {
+        tokens = (usage['total_tokens'] as num).toInt();
+      } else if (promptTokens != null || completionTokens != null) {
+        tokens = (promptTokens ?? 0) + (completionTokens ?? 0);
+      }
+    }
+
+    return AiResponse(
+      content,
+      tokens,
+      finishReason: finishReason,
+      promptTokens: promptTokens,
+      completionTokens: completionTokens,
+      durationMs: elapsedMs,
+    );
+  }
+
   /// Sends a task message requesting structured JSON output using a higher token
-  /// ceiling and parses/repairs the returned JSON object.
+  /// ceiling, optional SSE streaming with idle timeout, and JSON repair/retry.
   Future<Map<String, dynamic>> sendStructuredJsonRequest({
     required String systemPrompt,
     required String prompt,
     int minMaxTokens = 4096,
+    int escalateMaxTokensOnLength = 8192,
     double? temperatureOverride,
     int parseRetries = 0,
+    bool stream = true,
+    int? maxRetries,
+    Duration? idleTimeout,
+    Duration? connectTimeout,
+    bool Function()? isCancelled,
   }) async {
     var activePrompt = prompt;
     var activeMinTokens = minMaxTokens;
     FormatException? lastFormatError;
 
     for (var attempt = 0; attempt <= parseRetries; attempt++) {
-      final response = await sendTaskMessage(
-        systemPrompt,
-        activePrompt,
-        temperatureOverride: temperatureOverride ?? 0.3,
-        minMaxTokens: activeMinTokens,
+      final response = await runWithTaskOptions(
+        stream: stream,
+        maxRetries: maxRetries,
+        idleTimeout: idleTimeout,
+        connectTimeout: connectTimeout,
+        isCancelled: isCancelled,
+        body: () => sendTaskMessage(
+          systemPrompt,
+          activePrompt,
+          temperatureOverride: temperatureOverride ?? 0.3,
+          minMaxTokens: activeMinTokens,
+        ),
       );
       final jsonStr = extractJsonObject(response.content);
       try {
@@ -1668,8 +2041,9 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         if (attempt >= parseRetries) {
           rethrow;
         }
-        if (response.finishReason == 'length' && activeMinTokens < 8192) {
-          activeMinTokens = 8192;
+        if (response.finishReason == 'length' &&
+            activeMinTokens < escalateMaxTokensOnLength) {
+          activeMinTokens = escalateMaxTokensOnLength;
         }
         activePrompt = '''
 Your previous response could not be parsed as valid JSON (${e.message}).
