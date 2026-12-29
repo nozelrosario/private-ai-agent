@@ -13,6 +13,7 @@ import 'hardware_settings_service.dart';
 import 'mcp_auth_provider.dart';
 import 'mcp_client_service.dart';
 import 'mcp_server_service.dart';
+import 'prompt_context_optimizer.dart';
 import 'screen_automation_service.dart';
 import 'shizuku_service.dart';
 import 'system_control_service.dart';
@@ -327,11 +328,27 @@ CHANNEL DELIVERY RULES:
   bool hasEligibleMcpCapabilities({
     AgentPersona? persona,
     required TaskOriginContext origin,
+    TaskToolScope? scope,
   }) {
     if (!_mcpServers.mcpEnabled) return false;
-    return _mcpServers.eligibleTools(persona: persona, origin: origin).isNotEmpty ||
-        _mcpServers.hasEligibleResources(persona: persona, origin: origin) ||
-        _mcpServers.hasEligiblePrompts(persona: persona, origin: origin);
+    if (scope != null && !scope.includeMcpTools) return false;
+    final allEligible = _mcpServers.eligibleTools(persona: persona, origin: origin);
+    final hasTools = scope == null
+        ? allEligible.isNotEmpty
+        : allEligible.any(
+            (e) => scope.allowsMcpTool(e.server.slug, e.exposedName, e.tool.name),
+          );
+    if (hasTools) return true;
+    final servers = _mcpServers.eligibleServers(persona: persona, origin: origin);
+    final scopedServers = scope == null
+        ? servers
+        : servers.where((s) => scope.allowsMcpServerSlug(s.slug));
+    return scopedServers.any(
+      (s) =>
+          s.cachedResources.isNotEmpty ||
+          s.cachedResourceTemplates.isNotEmpty ||
+          s.cachedPrompts.isNotEmpty,
+    );
   }
 
   /// Builds the persona-scoped MCP capability summary injected into top-level
@@ -339,11 +356,13 @@ CHANNEL DELIVERY RULES:
   String buildAgentModeMcpSection({
     AgentPersona? persona,
     TaskOriginContext? origin,
+    TaskToolScope? scope,
   }) {
     final effectiveOrigin = origin ?? TaskOriginContext.homeChat();
     final mcpSection = _buildMcpToolsPromptSection(
       origin: effectiveOrigin,
       persona: persona,
+      scope: scope,
     );
     if (mcpSection.isEmpty) return '';
 
@@ -376,6 +395,7 @@ CHANNEL DELIVERY RULES:
   String buildTaskLoopToolsPrompt({
     TaskOriginContext? origin,
     AgentPersona? persona,
+    TaskToolScope? scope,
   }) {
     final effectiveOrigin = origin ?? TaskOriginContext.homeChat();
     final buf = StringBuffer();
@@ -386,33 +406,86 @@ CHANNEL DELIVERY RULES:
     final mcpSection = _buildMcpToolsPromptSection(
       origin: effectiveOrigin,
       persona: persona,
+      scope: scope,
     );
     if (mcpSection.isNotEmpty) {
       buf.writeln(mcpSection);
       buf.writeln();
     }
-    buf.writeln('NATIVE DEVICE, FILE SYSTEM & HARDWARE TOOLS (callable directly as "action"):');
+
+    final hiddenCategories = <String>[];
+    final nativeLines = StringBuffer();
     String? lastCat;
+    final seenCats = <String>{};
     for (final def in definitions) {
       if (!def.allowInTaskLoop) continue;
+      final catKey = PromptContextOptimizer.categoryKeyForLabel(def.category);
+      if (scope != null && !scope.allowsCategoryKey(catKey)) {
+        if (seenCats.add(catKey)) hiddenCategories.add(catKey);
+        continue;
+      }
       if (def.category != lastCat) {
-        buf.writeln('[${def.category}]');
+        nativeLines.writeln('[${def.category}]');
         lastCat = def.category;
       }
-      buf.writeln(def.toPromptLine());
+      nativeLines.writeln(def.toPromptLine());
     }
-    final mcpMentions = [
-      '`mcp__*`',
-      if (mcpSection.contains('mcp_read_resource')) '`mcp_read_resource`',
-      if (mcpSection.contains('mcp_get_prompt')) '`mcp_get_prompt`',
-    ].join(', ');
-    buf.writeln(
-      '\nTool Usage Guidance:\n'
-      '- TOOL-FIRST PRIORITY: Before opening any app or web browser (Chrome/Google), ALWAYS check whether ${mcpSection.isNotEmpty ? "an MCP EXTERNAL TOOL ($mcpMentions) or " : ""}a NATIVE TOOL above covers the request directly.\n'
-      '- ${mcpSection.isNotEmpty ? "MCP tools are available for this task: prefer calling a matching `mcp__*` tool directly as `\"action\"` instead of opening Chrome/Google Search. Note: `[askHuman]` tools automatically ask the user to confirm and remain valid to call; for `mcp__*` or data-lookup tools set `is_complete: false` so you inspect `PREVIOUS ACTION RESULT`, extract the specific facts/metrics answering the user, and respond on the next step with `\"action\": \"done\", \"is_complete\": true, \"final_response\": \"<clear formatted answer — never paste raw JSON or <mcp_untrusted_output> tags>\"`." : "Prefer direct native tools (`take_photo`, `list_files`, `read_file`, `write_file`, `query_media`, `deliver_media`, `get_device_status`, `read_notifications`, `read_sms`, `get_location`, `toggle_flashlight`, etc.) instead of fragile UI tapping whenever a native tool covers the request. For data-lookup tools, read `PREVIOUS ACTION RESULT` and summarize cleanly in `final_response`."}\n'
-      '- Immediately after `take_photo`, `record_audio`, or `take_screenshot`, call `deliver_media` with `{"path": "latest_capture"}` to send it back to the user on ${origin?.channelLabel ?? "the current channel"}.\n'
-      '- If `take_photo` fails with PERMISSION_DENIED or hardware restriction, you may fall back to `open_app` ("Camera"), snap the shutter, then call `query_media` (`media_type="photo"`, `latest=true`) + `deliver_media`.',
-    );
+    if (nativeLines.isNotEmpty) {
+      buf.writeln('NATIVE DEVICE, FILE SYSTEM & HARDWARE TOOLS (callable directly as "action"):');
+      buf.write(nativeLines.toString());
+    }
+
+    final hiddenMcpServers = <String>[];
+    if (scope != null &&
+        scope.allowRequestToolsEscapeHatch &&
+        _mcpServers.mcpEnabled) {
+      final eligibleServers = _mcpServers.eligibleServers(
+        persona: persona,
+        origin: effectiveOrigin,
+      );
+      for (final s in eligibleServers) {
+        if (!scope.allowsMcpServerSlug(s.slug)) {
+          final count = s.cachedTools
+              .where((t) => !s.disabledToolNames.contains(t.name))
+              .length;
+          hiddenMcpServers.add('${s.slug} ($count tools)');
+        }
+      }
+    }
+
+    if (scope != null &&
+        scope.allowRequestToolsEscapeHatch &&
+        (hiddenCategories.isNotEmpty || hiddenMcpServers.isNotEmpty)) {
+      buf.writeln();
+      buf.writeln(
+        'HIDDEN TOOL GROUPS (call `request_tools` to unlock for remaining steps if needed):',
+      );
+      if (hiddenCategories.isNotEmpty) {
+        buf.writeln('- Native categories: ${hiddenCategories.join(', ')}');
+      }
+      if (hiddenMcpServers.isNotEmpty) {
+        buf.writeln('- MCP servers: ${hiddenMcpServers.join(', ')}');
+      }
+      buf.writeln(
+        '- request_tools: {"categories": ["camera_hardware"], "mcp_servers": ["server_slug"]} - Unlock hidden tool schemas on demand.',
+      );
+    }
+
+    final hasNative = nativeLines.isNotEmpty;
+    final hasAnyMcp = mcpSection.isNotEmpty;
+    if (hasNative || hasAnyMcp) {
+      final mcpMentions = [
+        '`mcp__*`',
+        if (mcpSection.contains('mcp_read_resource')) '`mcp_read_resource`',
+        if (mcpSection.contains('mcp_get_prompt')) '`mcp_get_prompt`',
+      ].join(', ');
+      buf.writeln(
+        '\nTool Usage Guidance:\n'
+        '- TOOL-FIRST PRIORITY: Before opening any app or web browser (Chrome/Google), ALWAYS check whether ${hasAnyMcp ? "an MCP EXTERNAL TOOL ($mcpMentions) or " : ""}${hasNative ? "a NATIVE TOOL above" : "a hidden tool via `request_tools`"} covers the request directly.\n'
+        '- ${hasAnyMcp ? "MCP tools are available for this task: prefer calling a matching `mcp__*` tool directly as `\"action\"` instead of opening Chrome/Google Search. Note: `[askHuman]` tools automatically ask the user to confirm and remain valid to call; for `mcp__*` or data-lookup tools set `is_complete: false` so you inspect `PREVIOUS ACTION RESULT`, extract the specific facts/metrics answering the user, and respond on the next step with `\"action\": \"done\", \"is_complete\": true, \"final_response\": \"<clear formatted answer — never paste raw JSON or <mcp_untrusted_output> tags>\"`." : "Prefer direct native tools instead of fragile UI tapping whenever a native tool covers the request. For data-lookup tools, read `PREVIOUS ACTION RESULT` and summarize cleanly in `final_response`."}'
+        '${scope == null || scope.allowsCategoryKey(PromptContextOptimizer.catCameraHardware) || scope.allowsCategoryKey(PromptContextOptimizer.catFilesMedia) ? "\n- Immediately after `take_photo`, `record_audio`, or `take_screenshot`, call `deliver_media` with `{\"path\": \"latest_capture\"}` to send it back to the user on ${origin?.channelLabel ?? "the current channel"}.\n- If `take_photo` fails with PERMISSION_DENIED or hardware restriction, you may fall back to `open_app` (\"Camera\"), snap the shutter, then call `query_media` (`media_type=\"photo\"`, `latest=true`) + `deliver_media`." : ""}',
+      );
+    }
     return buf.toString().trim();
   }
 
@@ -462,13 +535,54 @@ CHANNEL DELIVERY RULES:
   String _buildMcpToolsPromptSection({
     required TaskOriginContext origin,
     AgentPersona? persona,
+    TaskToolScope? scope,
   }) {
     if (!_mcpServers.mcpEnabled) return '';
-    final eligible = _mcpServers.eligibleTools(persona: persona, origin: origin);
-    final hasResources =
-        _mcpServers.hasEligibleResources(persona: persona, origin: origin);
-    final hasPrompts =
-        _mcpServers.hasEligiblePrompts(persona: persona, origin: origin);
+    if (scope != null && !scope.includeMcpTools) return '';
+
+    final allEligible = _mcpServers.eligibleTools(persona: persona, origin: origin);
+    final eligibleServers =
+        _mcpServers.eligibleServers(persona: persona, origin: origin);
+
+    if (scope != null && scope.compactMcpIndexOnly) {
+      if (eligibleServers.isEmpty) return '';
+      final buf = StringBuffer();
+      buf.writeln(
+        'MCP EXTERNAL SERVERS INDEX (call `request_tools` with `{"mcp_servers": ["slug"]}` to load full tool schemas before calling):',
+      );
+      for (final s in eligibleServers) {
+        final fp = _mcpServers.getServerCapabilityFingerprint(
+          s,
+          persona: persona,
+          origin: origin,
+        );
+        if (fp.isNotEmpty) {
+          buf.writeln('- $fp');
+        }
+      }
+      return buf.toString().trim();
+    }
+
+    final eligible = scope == null
+        ? allEligible
+        : allEligible
+            .where(
+              (entry) => scope.allowsMcpTool(
+                entry.server.slug,
+                entry.exposedName,
+                entry.tool.name,
+              ),
+            )
+            .toList();
+    final scopedServers = scope == null
+        ? eligibleServers
+        : eligibleServers
+            .where((s) => scope.allowsMcpServerSlug(s.slug))
+            .toList();
+    final hasResources = scopedServers.any(
+      (s) => s.cachedResources.isNotEmpty || s.cachedResourceTemplates.isNotEmpty,
+    );
+    final hasPrompts = scopedServers.any((s) => s.cachedPrompts.isNotEmpty);
     if (eligible.isEmpty && !hasResources && !hasPrompts) return '';
 
     final buf = StringBuffer();
@@ -515,13 +629,20 @@ CHANNEL DELIVERY RULES:
     return buf.toString().trim();
   }
 
-  String buildSingleStepToolsPrompt() {
+  String buildSingleStepToolsPrompt({TaskToolScope? scope}) {
+    if (scope != null && !scope.includeNativeTools) return '';
     final buf = StringBuffer();
     String? lastCat;
     for (final def in definitions) {
       if (!def.allowSingleStep) continue;
+      if (scope != null &&
+          !scope.allowsCategoryKey(
+            PromptContextOptimizer.categoryKeyForLabel(def.category),
+          )) {
+        continue;
+      }
       if (def.category != lastCat) {
-        buf.writeln('[$lastCat -> ${def.category}]'.replaceFirst('null -> ', ''));
+        buf.writeln('[${def.category}]');
         lastCat = def.category;
       }
       buf.writeln(def.toPromptLine());

@@ -96,6 +96,8 @@ class _AiComposerSheetState extends State<AiComposerSheet> {
 
   bool _isGenerating = false;
   bool _includeRecentFailures = true;
+  bool _cancelled = false;
+  int _requestGeneration = 0;
   String? _error;
 
   SkillCompositionResult? _skillResult;
@@ -114,9 +116,22 @@ class _AiComposerSheetState extends State<AiComposerSheet> {
 
   @override
   void dispose() {
+    _cancelled = true;
+    _requestGeneration++;
     _promptController.dispose();
     _refineController.dispose();
     super.dispose();
+  }
+
+  void _cancelActiveRequest() {
+    _cancelled = true;
+    _requestGeneration++;
+    if (mounted) {
+      setState(() {
+        _isGenerating = false;
+        _error = 'Generation cancelled.';
+      });
+    }
   }
 
   bool get _hasDraft => _skillResult != null || _personaResult != null;
@@ -158,6 +173,10 @@ class _AiComposerSheetState extends State<AiComposerSheet> {
       return;
     }
 
+    final gen = ++_requestGeneration;
+    _cancelled = false;
+    bool isRequestCancelled() => _cancelled || gen != _requestGeneration;
+
     setState(() {
       _isGenerating = true;
       _error = null;
@@ -166,16 +185,21 @@ class _AiComposerSheetState extends State<AiComposerSheet> {
     try {
       await _skillService.init();
       await _personaService.init();
+      if (isRequestCancelled()) return;
 
       if (widget.entityType == AiComposerEntityType.skill) {
         final result = _mode == AiComposerMode.create
-            ? await _composerService.generateSkillFromDescription(text)
+            ? await _composerService.generateSkillFromDescription(
+                text,
+                isCancelled: isRequestCancelled,
+              )
             : await _composerService.enhanceSkill(
                 _enhanceSkillTarget!,
                 instruction: text,
                 includeRecentFailures: _includeRecentFailures,
+                isCancelled: isRequestCancelled,
               );
-        if (!mounted) return;
+        if (!mounted || isRequestCancelled()) return;
         setState(() {
           _skillResult = result;
           _history.add(ComposerTurn(
@@ -186,13 +210,17 @@ class _AiComposerSheetState extends State<AiComposerSheet> {
         });
       } else {
         final result = _mode == AiComposerMode.create
-            ? await _composerService.generatePersonaFromDescription(text)
+            ? await _composerService.generatePersonaFromDescription(
+                text,
+                isCancelled: isRequestCancelled,
+              )
             : await _composerService.enhancePersona(
                 _enhancePersonaTarget!,
                 instruction: text,
                 includeRecentFailures: _includeRecentFailures,
+                isCancelled: isRequestCancelled,
               );
-        if (!mounted) return;
+        if (!mounted || isRequestCancelled()) return;
         setState(() {
           _personaResult = result;
           _selectedProposedSkillIds =
@@ -205,17 +233,23 @@ class _AiComposerSheetState extends State<AiComposerSheet> {
         });
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && !isRequestCancelled()) {
         setState(() => _error = _formatComposerError(e));
       }
     } finally {
-      if (mounted) setState(() => _isGenerating = false);
+      if (mounted && gen == _requestGeneration) {
+        setState(() => _isGenerating = false);
+      }
     }
   }
 
   Future<void> _refineDraft() async {
     final tweak = _refineController.text.trim();
     if (tweak.isEmpty) return;
+
+    final gen = ++_requestGeneration;
+    _cancelled = false;
+    bool isRequestCancelled() => _cancelled || gen != _requestGeneration;
 
     setState(() {
       _isGenerating = true;
@@ -229,8 +263,9 @@ class _AiComposerSheetState extends State<AiComposerSheet> {
           currentDraft: _skillResult!.skill,
           refinementInstruction: tweak,
           history: _history,
+          isCancelled: isRequestCancelled,
         );
-        if (!mounted) return;
+        if (!mounted || isRequestCancelled()) return;
         setState(() {
           _skillResult = updated;
           _refineController.clear();
@@ -244,8 +279,9 @@ class _AiComposerSheetState extends State<AiComposerSheet> {
           refinementInstruction: tweak,
           currentProposedSkills: _personaResult!.proposedNewSkills,
           history: _history,
+          isCancelled: isRequestCancelled,
         );
-        if (!mounted) return;
+        if (!mounted || isRequestCancelled()) return;
         setState(() {
           _personaResult = updated;
           _selectedProposedSkillIds =
@@ -256,11 +292,13 @@ class _AiComposerSheetState extends State<AiComposerSheet> {
         });
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && !isRequestCancelled()) {
         setState(() => _error = _formatComposerError(e));
       }
     } finally {
-      if (mounted) setState(() => _isGenerating = false);
+      if (mounted && gen == _requestGeneration) {
+        setState(() => _isGenerating = false);
+      }
     }
   }
 
@@ -402,7 +440,11 @@ class _AiComposerSheetState extends State<AiComposerSheet> {
                   ),
                   IconButton(
                     icon: const Icon(Icons.close_rounded),
-                    onPressed: () => Navigator.pop(context),
+                    onPressed: () {
+                      _cancelled = true;
+                      _requestGeneration++;
+                      Navigator.pop(context);
+                    },
                   ),
                 ],
               ),
@@ -493,32 +535,47 @@ class _AiComposerSheetState extends State<AiComposerSheet> {
                   ],
 
                   const SizedBox(height: 12),
-                  FilledButton.icon(
-                    onPressed: (_isGenerating || !widget.aiService.isConfigured)
-                        ? null
-                        : _generateInitial,
-                    icon: _isGenerating
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
-                            ),
-                          )
-                        : Icon(_mode == AiComposerMode.enhance &&
-                                _promptController.text.trim().isEmpty
-                            ? Icons.fact_check_rounded
-                            : Icons.auto_awesome_rounded),
-                    label: Text(
-                      _isGenerating
-                          ? 'Composing with AI...'
-                          : (_mode == AiComposerMode.create
-                              ? 'Generate Draft'
-                              : (_promptController.text.trim().isEmpty
-                                  ? 'Run Auto-Audit & Enhance'
-                                  : 'Generate Enhanced Copy')),
-                    ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed:
+                              (_isGenerating || !widget.aiService.isConfigured)
+                                  ? null
+                                  : _generateInitial,
+                          icon: _isGenerating
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : Icon(_mode == AiComposerMode.enhance &&
+                                      _promptController.text.trim().isEmpty
+                                  ? Icons.fact_check_rounded
+                                  : Icons.auto_awesome_rounded),
+                          label: Text(
+                            _isGenerating
+                                ? 'Composing with AI...'
+                                : (_mode == AiComposerMode.create
+                                    ? 'Generate Draft'
+                                    : (_promptController.text.trim().isEmpty
+                                        ? 'Run Auto-Audit & Enhance'
+                                        : 'Generate Enhanced Copy')),
+                          ),
+                        ),
+                      ),
+                      if (_isGenerating) ...[
+                        const SizedBox(width: 8),
+                        OutlinedButton.icon(
+                          onPressed: _cancelActiveRequest,
+                          icon: const Icon(Icons.stop_rounded, size: 16),
+                          label: const Text('Cancel'),
+                        ),
+                      ],
+                    ],
                   ),
 
                   if (_error != null) ...[

@@ -11,6 +11,7 @@ import 'app_launcher_service.dart';
 import 'communication_service.dart';
 import 'contacts_service.dart';
 import 'mcp_auth_provider.dart';
+import 'prompt_context_optimizer.dart';
 import 'screen_automation_service.dart';
 import 'shizuku_service.dart';
 import 'system_control_service.dart';
@@ -70,6 +71,8 @@ class ActionHandler {
     AgentPersona? persona,
     QueuedTaskSource taskSource = QueuedTaskSource.homeChat,
     TaskOriginContext? originContext,
+    TaskToolScope? initialToolScope,
+    List<String>? candidateSkillIds,
     DeliverMediaCallback? onDeliverMedia,
     void Function(int position)? onQueued,
     void Function(String)? onProgress,
@@ -336,6 +339,8 @@ class ActionHandler {
                 final out = await executor.executeTask(
                   goal,
                   overridePersona: persona,
+                  initialToolScope: initialToolScope,
+                  candidateSkillIds: candidateSkillIds,
                 );
                 collectedAttachments =
                     List<TaskAttachment>.from(executor.lastTaskAttachments);

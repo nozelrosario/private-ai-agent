@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:developer' as developer;
 import '../models/agent_persona.dart';
+import '../models/agent_tool.dart';
 import '../models/autonomous_routine.dart';
 import '../models/custom_skill.dart';
 import '../utils/json_helpers.dart';
@@ -8,6 +9,7 @@ import 'ai_service.dart';
 import 'custom_skill_service.dart';
 import 'mcp_server_service.dart';
 import 'persona_service.dart';
+import 'prompt_context_optimizer.dart';
 import 'routine_service.dart';
 
 enum EcosystemIntentType {
@@ -28,6 +30,10 @@ class PersonaRoutingDecision {
   final String? routineAction; // 'run' | 'enable' | 'disable'
   final String effectiveQuery;
   final bool isTrivialChat;
+  final List<String> neededToolCategories;
+  final List<String> neededMcpServerSlugs;
+  final List<String> candidateSkillIds;
+  final bool hasToolScopeSuggestion;
 
   const PersonaRoutingDecision({
     required this.persona,
@@ -39,7 +45,36 @@ class PersonaRoutingDecision {
     this.routineAction,
     required this.effectiveQuery,
     this.isTrivialChat = false,
+    this.neededToolCategories = const [],
+    this.neededMcpServerSlugs = const [],
+    this.candidateSkillIds = const [],
+    this.hasToolScopeSuggestion = false,
   });
+
+  /// Converts Stage-1 triage output into a scoped [TaskToolScope] with the
+  /// self-healing `request_tools` escape hatch enabled.
+  TaskToolScope? toTaskToolScope({bool allowEmptyForChat = true}) {
+    if (isTrivialChat ||
+        (intentType == EcosystemIntentType.chat && allowEmptyForChat)) {
+      return const TaskToolScope.chatOnly();
+    }
+    if (!hasToolScopeSuggestion) return null;
+    final cats = neededToolCategories
+        .map(PromptContextOptimizer.normalizeCategoryKey)
+        .whereType<String>()
+        .toSet();
+    final mcpSlugs = neededMcpServerSlugs
+        .map((s) => s.trim().toLowerCase())
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    return TaskToolScope(
+      allowedCategoryKeys: cats.isNotEmpty ? cats : null,
+      allowedMcpServerSlugs: mcpSlugs,
+      includeNativeTools: true,
+      includeMcpTools: mcpSlugs.isNotEmpty,
+      allowRequestToolsEscapeHatch: true,
+    );
+  }
 }
 
 class PersonaRouterService {
@@ -118,6 +153,7 @@ class PersonaRouterService {
         intentType: EcosystemIntentType.chat,
         effectiveQuery: trimmed,
         isTrivialChat: true,
+        hasToolScopeSuggestion: true,
       );
     }
 
@@ -208,6 +244,7 @@ class PersonaRouterService {
         intentType: EcosystemIntentType.chat,
         effectiveQuery: trimmed,
         isTrivialChat: true,
+        hasToolScopeSuggestion: true,
       );
     }
 
@@ -273,77 +310,117 @@ class PersonaRouterService {
     required List<CustomSkill> enabledSkills,
     required List<AutonomousRoutine> routines,
   }) async {
+    final lowerQuery = query.toLowerCase();
     final skillMap = {for (final s in enabledSkills) s.id: s};
+    final mcpService = McpServerService();
+    final origin = TaskOriginContext.homeChat();
+    final eligibleServerSlugs = <String>{};
+
     final personaCatalog = livePersonas.map((p) {
-      final scopedSummaries = p.assignedSkillIds
+      final assignedSkills = p.assignedSkillIds
           .map((id) => skillMap[id])
           .whereType<CustomSkill>()
-          .map((s) => '${s.name} (${s.triggerKeywords.take(4).join(', ')})')
           .toList();
-      final mcpSummaries = McpServerService().summarizePersonaMcpCapabilities(
-        p,
-        includeDescriptions: true,
+      final slicedSkills = PromptContextOptimizer.selectRelevantSkills(
+        query,
+        assignedSkills,
+        maxFull: 8,
       );
+      final scopedSummaries = slicedSkills.top
+          .map((s) => '${s.id}: ${s.name}')
+          .toList();
+      final eligibleServers =
+          mcpService.eligibleServers(persona: p, origin: origin);
+      final mcpFingerprints = <String>[];
+      for (final srv in eligibleServers) {
+        final fp = mcpService.getServerCapabilityFingerprint(
+          srv,
+          persona: p,
+          origin: origin,
+        );
+        if (fp.isNotEmpty) {
+          eligibleServerSlugs.add(srv.slug);
+          mcpFingerprints.add(fp);
+        }
+      }
+      final descShort = p.description.trim().length > 100
+          ? '${p.description.trim().substring(0, 97)}...'
+          : p.description.trim();
       return {
         'id': p.id,
         'name': p.name,
-        'description': p.description,
-        'is_default_fallback': p.id == fallbackPersona.id,
-        'scoped_skills': scopedSummaries,
-        if (mcpSummaries.isNotEmpty) 'mcp_tools': mcpSummaries,
+        'desc': descShort,
+        if (p.id == fallbackPersona.id) 'default': true,
+        if (scopedSummaries.isNotEmpty) 'skills': scopedSummaries,
+        if (slicedSkills.rest.isNotEmpty)
+          'more_skills': slicedSkills.rest.length,
+        if (mcpFingerprints.isNotEmpty) 'mcp': mcpFingerprints,
         if (p.mcpUsageGuidance != null && p.mcpUsageGuidance!.trim().isNotEmpty)
-          'mcp_usage_guidance': p.mcpUsageGuidance!.trim(),
+          'mcp_hint': p.mcpUsageGuidance!.trim().length > 120
+              ? '${p.mcpUsageGuidance!.trim().substring(0, 117)}...'
+              : p.mcpUsageGuidance!.trim(),
       };
     }).toList();
 
+    final mentionsRoutineManagement = lowerQuery.contains('routine') ||
+        lowerQuery.contains('enable') ||
+        lowerQuery.contains('resume') ||
+        lowerQuery.contains('turn on') ||
+        lowerQuery.contains('disable') ||
+        lowerQuery.contains('pause');
     final routineCatalog = routines
+        .where((r) => r.isEnabled || mentionsRoutineManagement)
+        .take(15)
         .map((r) => {
               'id': r.id,
               'name': r.name,
-              'description': r.description,
               'persona_id': r.personaId,
-              'is_enabled': r.isEnabled,
+              if (!r.isEnabled) 'enabled': false,
             })
         .toList();
 
     const systemPrompt = '''
-You are an intelligent Persona & App Ecosystem Router for PrivateAgent (an Android AI assistant).
-Given a user's request and the catalog of available Personas (with their scoped Custom Skills and attached external MCP tools) and Autonomous Routines, determine:
-1. Which persona_id is best suited to handle this request. If a persona's `mcp_tools` or `mcp_usage_guidance` match the request's domain (e.g., finance/stocks/tickers, GitHub/issues, weather, DB/docs), prefer that persona; otherwise fall back to the default general persona.
-2. What intent_type applies:
-   - "routine": User explicitly wants to trigger, run, enable, or disable one of the configured Autonomous Routines.
-   - "media_share": User asks to take a photo/selfie, record audio, capture a screenshot, or send/share a photo, video, audio clip, or file from their device.
-   - "skill_or_task": Request needs live/external MCP tool lookups, multi-step automation, filesystem read/write/list, notifications/SMS/call-log inspection, device status/location check, or one of the persona's Custom Skills.
-   - "direct_action": Simple single-step action (open app, call, SMS, alarm, volume, brightness, flashlight toggle, Wi-Fi/Bluetooth/ringer/DND, clipboard, lock screen).
-   - "chat": Pure conversational question, advice, or Q&A with NO live external tool or device action needed.
-3. If intent_type is "routine", identify matched_routine_id and routine_action ("run" | "enable" | "disable").
+You are PrivateAgent's Stage-1 Ecosystem Triage Router.
+Given a user request and compact indexes of Personas, enabled Routines, native tool categories, and MCP servers, return ONLY a JSON object deciding:
+1. "persona_id": best persona (match domain skills/mcp/mcp_hint first, else default persona).
+2. "intent_type":
+   - "routine": trigger, run, enable, or disable a listed routine.
+   - "media_share": take photo/selfie, record audio, screenshot, or send/share device photo/video/audio/file.
+   - "skill_or_task": live MCP lookup, multi-step automation, filesystem, notifications/SMS/call-log, device status/location, or custom skill.
+   - "direct_action": single simple action (open app, call, SMS, alarm, volume, brightness, flashlight, Wi-Fi/BT/ringer/DND, clipboard, lock screen).
+   - "chat": pure conversation/Q&A needing NO live external tool or device action.
+3. "needed_tool_categories": subset of ["files_media","camera_hardware","device_telemetry","personal_os"] actually needed (empty [] for pure chat).
+4. "needed_mcp_servers": subset of eligible MCP server slugs listed under personas' "mcp" entries that are relevant to this request (empty [] if none).
+5. "candidate_skill_ids": up to 3 skill IDs from the chosen persona's "skills" matching this request (empty [] if none).
 
-Respond with ONLY a JSON object:
+JSON ONLY:
 {
-  "persona_id": "id_from_catalog",
+  "persona_id": "id",
   "confidence": 0.9,
-  "rationale": "Brief 1-sentence reason for choosing this persona",
+  "rationale": "1 short sentence",
   "intent_type": "routine|skill_or_task|direct_action|media_share|chat",
   "matched_routine_id": null,
-  "routine_action": null
+  "routine_action": null,
+  "needed_tool_categories": [],
+  "needed_mcp_servers": [],
+  "candidate_skill_ids": []
 }
 ''';
 
     final prompt = '''
 USER REQUEST: "$query"
-
-AVAILABLE PERSONAS:
+PERSONAS:
 ${jsonEncode(personaCatalog)}
-
-AVAILABLE AUTONOMOUS ROUTINES:
-${jsonEncode(routineCatalog)}
+${routineCatalog.isNotEmpty ? 'ROUTINES:\n${jsonEncode(routineCatalog)}' : ''}
 ''';
 
     final decoded = await _aiService.sendStructuredJsonRequest(
       systemPrompt: systemPrompt,
       prompt: prompt,
-      minMaxTokens: 768,
+      minMaxTokens: 512,
       temperatureOverride: 0.15,
+      maxRetries: 1,
+      stream: true,
     );
 
     final pickedId = JsonHelpers.asOptionalText(decoded['persona_id']);
@@ -359,6 +436,27 @@ ${jsonEncode(routineCatalog)}
       JsonHelpers.asOptionalText(decoded['intent_type']),
       query,
     );
+
+    final parsedCategories =
+        JsonHelpers.asStringList(decoded['needed_tool_categories'])
+            .map(PromptContextOptimizer.normalizeCategoryKey)
+            .whereType<String>()
+            .toSet()
+            .toList();
+    final parsedMcpSlugs =
+        JsonHelpers.asStringList(decoded['needed_mcp_servers'])
+            .map((s) => s.trim().toLowerCase())
+            .where((s) => eligibleServerSlugs.isEmpty || eligibleServerSlugs.contains(s))
+            .toSet()
+            .toList();
+    final parsedSkillIds = JsonHelpers.asStringList(decoded['candidate_skill_ids'])
+        .where((id) => skillMap.containsKey(id))
+        .take(5)
+        .toList();
+
+    final hasScope = decoded.containsKey('needed_tool_categories') ||
+        decoded.containsKey('needed_mcp_servers') ||
+        intent == EcosystemIntentType.chat;
 
     AutonomousRoutine? matchedRoutine;
     if (matchedRoutineId != null) {
@@ -397,6 +495,10 @@ ${jsonEncode(routineCatalog)}
       matchedRoutineId: matchedRoutine?.id,
       routineAction: matchedRoutine != null ? (routineAction ?? 'run') : null,
       effectiveQuery: query,
+      neededToolCategories: parsedCategories,
+      neededMcpServerSlugs: parsedMcpSlugs,
+      candidateSkillIds: parsedSkillIds,
+      hasToolScopeSuggestion: hasScope,
     );
   }
 
@@ -468,6 +570,16 @@ ${jsonEncode(routineCatalog)}
       }
     }
 
+    final inferredCats = PromptContextOptimizer.inferToolCategories(query);
+    final eligibleMcpTools = McpServerService().eligibleTools(
+      persona: best,
+      origin: TaskOriginContext.homeChat(),
+    );
+    final inferredMcpSlugs = PromptContextOptimizer.inferMcpServerSlugs(
+      query,
+      eligibleMcpTools,
+    );
+
     return PersonaRoutingDecision(
       persona: best,
       wasAutoSelected: true,
@@ -477,6 +589,10 @@ ${jsonEncode(routineCatalog)}
           : 'Default fallback persona',
       intentType: _heuristicIntentType(query),
       effectiveQuery: query,
+      neededToolCategories: inferredCats.toList(),
+      neededMcpServerSlugs: inferredMcpSlugs.toList(),
+      hasToolScopeSuggestion:
+          inferredCats.isNotEmpty || inferredMcpSlugs.isNotEmpty,
     );
   }
 

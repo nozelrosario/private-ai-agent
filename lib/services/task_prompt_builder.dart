@@ -3,6 +3,7 @@ import '../models/agent_tool.dart';
 import '../models/custom_skill.dart';
 import 'agent_tool_registry.dart';
 import 'custom_skill_service.dart';
+import 'prompt_context_optimizer.dart';
 
 /// Pure, side-effect-free formatter turning raw accessibility node lists into
 /// the exact text dumps consumed by [TaskExecutor] and [EvaluationService].
@@ -315,12 +316,14 @@ Rules:
 - Keep reasoning very brief (1 sentence)
 ''';
 
-  /// Builds the full system prompt including tool registry definitions and
-  /// optional HITL tool directives.
+  /// Builds the full system prompt with the static core prefix first (for
+  /// provider-side prompt prefix caching), followed by scoped tool registry
+  /// definitions, MCP briefing, and optional HITL tool directives.
   static String buildTaskSystemPrompt({
     required AgentToolRegistry toolRegistry,
     required TaskOriginContext origin,
     AgentPersona? persona,
+    TaskToolScope? toolScope,
     bool includeNotifyUser = false,
     bool includeAskHuman = false,
     String? hitlChannelLabel,
@@ -328,10 +331,18 @@ Rules:
     final buf = StringBuffer(baseTaskSystemPrompt);
     buf.writeln();
     buf.writeln(
-      toolRegistry.buildTaskLoopToolsPrompt(origin: origin, persona: persona),
+      toolRegistry.buildTaskLoopToolsPrompt(
+        origin: origin,
+        persona: persona,
+        scope: toolScope,
+      ),
     );
     if (persona != null &&
-        toolRegistry.hasEligibleMcpCapabilities(persona: persona, origin: origin)) {
+        toolRegistry.hasEligibleMcpCapabilities(
+          persona: persona,
+          origin: origin,
+          scope: toolScope,
+        )) {
       buf.writeln();
       buf.writeln('PERSONA MCP PRIORITY BRIEFING ("${persona.name}"):');
       buf.writeln(
