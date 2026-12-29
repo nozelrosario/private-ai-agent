@@ -1217,13 +1217,13 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     double? temperatureOverride,
     String? memoryContext,
     String? ecosystemContext,
-    TaskToolScope? toolScope,
     List<Map<String, String>>? historyOverride,
   }) async {
     if (_apiKey == null || _apiKey!.isEmpty) {
       throw Exception('API Key is not configured. Please go to Settings.');
     }
 
+    final toolScope = Zone.current[_toolScopeZoneKey] as TaskToolScope?;
     final activeHistory = historyOverride ?? _conversationHistory;
     activeHistory.add({'role': 'user', 'content': message});
     var addedUserTurn = true;
@@ -1349,6 +1349,30 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
 
   /// Send a message and stream the response chunk-by-chunk.
   Stream<String> sendMessageStream(
+    String message, {
+    bool isAgentMode = true,
+    AgentPersona? persona,
+    TaskOriginContext? origin,
+    String? systemPromptAppendix,
+    double? temperatureOverride,
+    String? memoryContext,
+    String? ecosystemContext,
+  }) {
+    final toolScope = Zone.current[_toolScopeZoneKey] as TaskToolScope?;
+    return _sendMessageStreamInternal(
+      message,
+      isAgentMode: isAgentMode,
+      persona: persona,
+      origin: origin,
+      systemPromptAppendix: systemPromptAppendix,
+      temperatureOverride: temperatureOverride,
+      memoryContext: memoryContext,
+      ecosystemContext: ecosystemContext,
+      toolScope: toolScope,
+    );
+  }
+
+  Stream<String> _sendMessageStreamInternal(
     String message, {
     bool isAgentMode = true,
     AgentPersona? persona,
@@ -1527,6 +1551,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
   static const Object _taskIdleTimeoutZoneKey = #privateAgentAiTaskIdleTimeout;
   static const Object _taskConnectTimeoutZoneKey =
       #privateAgentAiTaskConnectTimeout;
+  static const Object _toolScopeZoneKey = #privateAgentAiToolScope;
 
   /// Runs [body] with a cancellation predicate visible to [sendTaskMessage]
   /// retry loops without altering subclass method signatures.
@@ -1537,14 +1562,15 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     return runWithTaskOptions(isCancelled: isCancelled, body: body);
   }
 
-  /// Runs [body] with per-call task request overrides (streaming, retry count,
-  /// idle/connect timeouts, and chained cancellation) without altering
-  /// [sendTaskMessage] subclass signatures.
+  /// Runs [body] with per-call request overrides (streaming, retry count,
+  /// idle/connect timeouts, tool scope, and chained cancellation) without
+  /// altering [sendMessage]/[sendMessageStream]/[sendTaskMessage] subclass signatures.
   static R runWithTaskOptions<R>({
     bool? stream,
     int? maxRetries,
     Duration? idleTimeout,
     Duration? connectTimeout,
+    TaskToolScope? toolScope,
     bool Function()? isCancelled,
     required R Function() body,
   }) {
@@ -1555,6 +1581,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     if (connectTimeout != null) {
       values[_taskConnectTimeoutZoneKey] = connectTimeout;
     }
+    if (toolScope != null) values[_toolScopeZoneKey] = toolScope;
     if (isCancelled != null) {
       final parentCheck =
           Zone.current[_cancelCheckZoneKey] as bool Function()?;

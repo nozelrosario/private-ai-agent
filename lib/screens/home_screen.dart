@@ -243,19 +243,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ? '$originDirective\n\n$skillsBlock'
             : originDirective;
       }
-      final stream = _aiService
-          .sendMessageStream(
-            effectiveQuery,
-            isAgentMode: isAgent,
-            persona: activePersona,
-            origin: TaskOriginContext.homeChat(),
-            systemPromptAppendix: activePersona.systemPromptModifier,
-            temperatureOverride: activePersona.temperatureOverride,
-            memoryContext: memoryContext,
-            ecosystemContext: ecosystemContext,
-            toolScope: agentToolScope,
-          )
-          .timeout(
+      final stream = AiService.runWithTaskOptions(
+        toolScope: agentToolScope,
+        body: () => _aiService.sendMessageStream(
+          effectiveQuery,
+          isAgentMode: isAgent,
+          persona: activePersona,
+          origin: TaskOriginContext.homeChat(),
+          systemPromptAppendix: activePersona.systemPromptModifier,
+          temperatureOverride: activePersona.temperatureOverride,
+          memoryContext: memoryContext,
+          ecosystemContext: ecosystemContext,
+        ),
+      ).timeout(
             const Duration(seconds: 90),
             onTimeout: (sink) {
               sink.addError(

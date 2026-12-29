@@ -1363,16 +1363,18 @@ class TelegramService {
 
       unawaited(sendChatAction(chatId, 'typing'));
       final aiResponse = await _racePreQueue(
-        _aiService.sendMessage(
-          decision.effectiveQuery,
-          persona: chosenPersona,
-          origin: telegramOrigin,
-          systemPromptAppendix: chosenPersona.systemPromptModifier,
-          temperatureOverride: chosenPersona.temperatureOverride,
-          memoryContext: memoryContext,
-          ecosystemContext: ecosystemContext,
+        AiService.runWithTaskOptions(
           toolScope: agentToolScope,
-          historyOverride: _telegramConversationHistory,
+          body: () => _aiService.sendMessage(
+            decision.effectiveQuery,
+            persona: chosenPersona,
+            origin: telegramOrigin,
+            systemPromptAppendix: chosenPersona.systemPromptModifier,
+            temperatureOverride: chosenPersona.temperatureOverride,
+            memoryContext: memoryContext,
+            ecosystemContext: ecosystemContext,
+            historyOverride: _telegramConversationHistory,
+          ),
         ),
         reqGen,
         preQueueCancel,

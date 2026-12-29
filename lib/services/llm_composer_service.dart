@@ -311,13 +311,13 @@ class LlmComposerService {
     // For refine calls, omit unrelated rest items completely to stay lean.
     final compactOtherSkills = isRefine
         ? const <String>[]
-        : (stage1Succeeded ? const <String>[] : skillSlice.rest)
+        : (stage1Succeeded ? const <CustomSkill>[] : skillSlice.rest)
             .take(25)
             .map((s) => '${s.id}: ${s.name}')
             .toList();
     final compactOtherPersonas = (isRefine || !isPersonaComposition)
         ? const <String>[]
-        : (stage1Succeeded ? const <String>[] : personaSlice.rest)
+        : (stage1Succeeded ? const <AgentPersona>[] : personaSlice.rest)
             .take(15)
             .map((p) => '${p.id}: ${p.name}')
             .toList();
