@@ -57,6 +57,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   late TextEditingController _modelController;
   late TextEditingController _telegramTokenController;
   late TextEditingController _telegramChatIdController;
+  String _selectedProvider = AiProviderPreset.deepseek.id;
   bool _obscureKey = true;
   bool _isApplyingPreset = false;
   bool _telegramEnabled = false;
@@ -113,6 +114,8 @@ class _SettingsScreenState extends State<SettingsScreen>
     _apiKeyController = TextEditingController(text: widget.aiService.apiKey);
     _baseUrlController = TextEditingController(text: widget.aiService.baseUrl);
     _modelController = TextEditingController(text: widget.aiService.model);
+    _selectedProvider =
+        AiProviderPreset.bySettingsId(widget.aiService.providerId).id;
     _telegramTokenController = TextEditingController(
       text: widget.telegramService.botToken,
     );
@@ -162,8 +165,8 @@ class _SettingsScreenState extends State<SettingsScreen>
     });
 
     // Auto-save listeners
-    _apiKeyController.addListener(_autoSave);
-    _baseUrlController.addListener(_autoSave);
+    _apiKeyController.addListener(_onApiKeyChanged);
+    _baseUrlController.addListener(_onBaseUrlChanged);
     _modelController.addListener(_autoSave);
     _telegramTokenController.addListener(_autoSave);
     _maxTokensController.addListener(_autoSave);
@@ -239,8 +242,8 @@ class _SettingsScreenState extends State<SettingsScreen>
         .removeListener(_onSnapshotDiskChanged);
     WidgetsBinding.instance.removeObserver(this);
     _personaService.activePersonaNotifier.removeListener(_onActivePersonaChanged);
-    _apiKeyController.removeListener(_autoSave);
-    _baseUrlController.removeListener(_autoSave);
+    _apiKeyController.removeListener(_onApiKeyChanged);
+    _baseUrlController.removeListener(_onBaseUrlChanged);
     _modelController.removeListener(_autoSave);
     _telegramTokenController.removeListener(_autoSave);
     _maxTokensController.removeListener(_autoSave);
@@ -384,12 +387,41 @@ class _SettingsScreenState extends State<SettingsScreen>
     setState(() => _permissions[name] = status);
   }
 
+  void _onApiKeyChanged() {
+    if (_isApplyingPreset) return;
+    widget.aiService.saveSettings(
+      apiKey: _apiKeyController.text.trim(),
+      baseUrl: _baseUrlController.text.trim(),
+      model: _modelController.text.trim(),
+      providerId: _selectedProvider,
+      updateProviderKey: true,
+    );
+  }
+
+  void _onBaseUrlChanged() {
+    if (_isApplyingPreset) return;
+    if (_selectedProvider != 'custom') {
+      setState(() {
+        _selectedProvider = 'custom';
+      });
+    }
+    widget.aiService.saveSettings(
+      apiKey: _apiKeyController.text.trim(),
+      baseUrl: _baseUrlController.text.trim(),
+      model: _modelController.text.trim(),
+      providerId: 'custom',
+      updateProviderKey: false,
+    );
+  }
+
   void _autoSave() {
     if (_isApplyingPreset) return;
     widget.aiService.saveSettings(
       apiKey: _apiKeyController.text.trim(),
       baseUrl: _baseUrlController.text.trim(),
       model: _modelController.text.trim(),
+      providerId: _selectedProvider,
+      updateProviderKey: false,
     );
 
     final chatIdText = _telegramChatIdController.text.trim();
@@ -419,33 +451,71 @@ class _SettingsScreenState extends State<SettingsScreen>
     });
   }
 
-  void _applyPreset({
-    String? baseUrl,
-    String? model,
-    bool clearAll = false,
-  }) {
+  void _selectProvider(String providerId) {
+    final preset = AiProviderPreset.bySettingsId(providerId);
+    final isCustom = preset.id == 'custom';
+    final restoredKey =
+        isCustom ? '' : widget.aiService.apiKeyForProvider(preset.id);
+
     _isApplyingPreset = true;
     try {
-      if (clearAll) {
-        _baseUrlController.clear();
-        _apiKeyController.clear();
-        _modelController.clear();
-      } else {
-        if (baseUrl != null) {
-          _baseUrlController.text = baseUrl;
+      setState(() {
+        _selectedProvider = preset.id;
+        if (isCustom) {
+          _baseUrlController.clear();
+          _apiKeyController.clear();
+          _modelController.clear();
+        } else {
+          _apiKeyController.text = restoredKey;
+          _baseUrlController.text = preset.baseUrl;
+          if (preset.defaultModel.isNotEmpty) {
+            _modelController.text = preset.defaultModel;
+          }
         }
-        if (model != null && model.isNotEmpty) {
-          _modelController.text = model;
-        }
-      }
+      });
     } finally {
       _isApplyingPreset = false;
     }
 
-    if (clearAll) {
-      widget.aiService.clearConfiguration();
+    if (isCustom) {
+      widget.aiService.saveSettings(
+        apiKey: '',
+        baseUrl: '',
+        model: '',
+        providerId: 'custom',
+        updateProviderKey: false,
+        allowEmptyBaseUrl: true,
+        allowEmptyModel: true,
+      );
     } else {
-      _autoSave();
+      widget.aiService.saveSettings(
+        apiKey: restoredKey,
+        baseUrl: _baseUrlController.text.trim(),
+        model: _modelController.text.trim(),
+        providerId: preset.id,
+        updateProviderKey: false,
+      );
+    }
+  }
+
+  IconData _getProviderIcon(String providerId) {
+    switch (providerId) {
+      case 'local':
+        return Icons.dns_rounded;
+      case 'ollama':
+        return Icons.computer_rounded;
+      case 'ollama_cloud':
+        return Icons.cloud_outlined;
+      case 'deepseek':
+        return Icons.analytics_rounded;
+      case 'groq':
+        return Icons.speed_rounded;
+      case 'nvidia':
+        return Icons.memory_rounded;
+      case 'openrouter':
+        return Icons.alt_route_rounded;
+      default:
+        return Icons.settings_suggest_rounded;
     }
   }
 
@@ -745,6 +815,42 @@ class _SettingsScreenState extends State<SettingsScreen>
             subtitle: 'Supports any OpenAI-compatible API endpoint',
             isDark: isDark,
             children: [
+              DropdownButtonFormField<String>(
+                key: const ValueKey('settings_ai_provider_dropdown'),
+                isExpanded: true,
+                value: _selectedProvider,
+                decoration: _buildInputDecoration(
+                  labelText: 'AI Provider',
+                  hintText: 'Select provider',
+                  prefixIcon: Icon(
+                    _getProviderIcon(_selectedProvider),
+                    size: 18,
+                  ),
+                ),
+                items: AiProviderPreset.settingsPresets.map((preset) {
+                  return DropdownMenuItem<String>(
+                    value: preset.id,
+                    child: Row(
+                      children: [
+                        Icon(_getProviderIcon(preset.id), size: 18),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            preset.label,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }).toList(growable: false),
+                onChanged: (value) {
+                  if (value != null) {
+                    _selectProvider(value);
+                  }
+                },
+              ),
+              const SizedBox(height: 12),
               TextField(
                 controller: _apiKeyController,
                 decoration: _buildInputDecoration(
@@ -769,76 +875,6 @@ class _SettingsScreenState extends State<SettingsScreen>
                   hintText: 'https://api.deepseek.com',
                   prefixIcon: const Icon(Icons.dns_rounded, size: 18),
                 ),
-              ),
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 8,
-                runSpacing: 4,
-                children: [
-                  ActionChip(
-                    label: const Text(
-                      'Local Server',
-                      style: TextStyle(fontSize: 11),
-                    ),
-                    tooltip: 'For local Llama.cpp or LM Studio',
-                    onPressed: () => _applyPreset(
-                      baseUrl: AiProviderPreset.localSettings.baseUrl,
-                    ),
-                  ),
-                  ActionChip(
-                    label: const Text(
-                      'Ollama Cloud',
-                      style: TextStyle(fontSize: 11),
-                    ),
-                    onPressed: () => _applyPreset(
-                      baseUrl: AiProviderPreset.ollamaCloud.baseUrl,
-                      model: AiProviderPreset.ollamaCloud.defaultModel,
-                    ),
-                  ),
-                  ActionChip(
-                    label: const Text(
-                      'DeepSeek',
-                      style: TextStyle(fontSize: 11),
-                    ),
-                    onPressed: () => _applyPreset(
-                      baseUrl: AiProviderPreset.deepseek.baseUrl,
-                      model: AiProviderPreset.deepseek.defaultModel,
-                    ),
-                  ),
-                  ActionChip(
-                    label: const Text('Groq', style: TextStyle(fontSize: 11)),
-                    onPressed: () => _applyPreset(
-                      baseUrl: AiProviderPreset.groq.baseUrl,
-                      model: AiProviderPreset.groq.defaultModel,
-                    ),
-                  ),
-                  ActionChip(
-                    avatar: const Icon(Icons.memory_rounded, size: 16),
-                    label: const Text('NVIDIA', style: TextStyle(fontSize: 11)),
-                    tooltip: 'NVIDIA NIM free endpoints',
-                    onPressed: () => _applyPreset(
-                      baseUrl: AiProviderPreset.nvidia.baseUrl,
-                      model: AiProviderPreset.nvidia.defaultModel,
-                    ),
-                  ),
-                  ActionChip(
-                    avatar: const Icon(Icons.alt_route_rounded, size: 16),
-                    label: const Text(
-                      'OpenRouter',
-                      style: TextStyle(fontSize: 11),
-                    ),
-                    tooltip: 'OpenRouter unified model gateway',
-                    onPressed: () => _applyPreset(
-                      baseUrl: AiProviderPreset.openRouter.baseUrl,
-                      model: AiProviderPreset.openRouter.defaultModel,
-                    ),
-                  ),
-                  ActionChip(
-                    label: const Text('Custom', style: TextStyle(fontSize: 11)),
-                    tooltip: 'Clear fields',
-                    onPressed: () => _applyPreset(clearAll: true),
-                  ),
-                ],
               ),
               const SizedBox(height: 12),
               Row(

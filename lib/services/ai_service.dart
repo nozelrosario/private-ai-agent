@@ -779,9 +779,59 @@ class AiService {
     return trimmed;
   }
 
+  static const String providerPrefKey = 'api_provider';
+  static const String apiKeysByProviderPrefKey = 'api_keys_by_provider';
+
+  static const Set<String> _knownProviderIds = {
+    'local',
+    'ollama',
+    'ollama_cloud',
+    'deepseek',
+    'groq',
+    'nvidia',
+    'openrouter',
+    'custom',
+  };
+
+  static String normalizeProviderId(
+    String? providerId, {
+    String fallbackBaseUrl = '',
+  }) {
+    final cleaned = providerId?.trim().toLowerCase() ?? '';
+    if (_knownProviderIds.contains(cleaned)) {
+      return cleaned;
+    }
+    return ModelCatalogService.detectPresetIdFromBaseUrl(fallbackBaseUrl);
+  }
+
+  static Map<String, String> _decodeApiKeysMap(String? rawJson) {
+    final trimmed = rawJson?.trim() ?? '';
+    if (trimmed.isEmpty) return <String, String>{};
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is! Map) return <String, String>{};
+      final result = <String, String>{};
+      for (final entry in decoded.entries) {
+        final key = entry.key.toString().trim().toLowerCase();
+        if (!_knownProviderIds.contains(key)) continue;
+        final value = ModelCatalogService.normalizeApiKey(
+          entry.value?.toString() ?? '',
+        );
+        if (value.isNotEmpty) {
+          result[key] = value;
+        }
+      }
+      return result;
+    } catch (_) {
+      return <String, String>{};
+    }
+  }
+
   String? _apiKey;
   String _baseUrl = _defaultBaseUrl;
   String _model = _defaultModel;
+  String _providerId = AiProviderPreset.deepseek.id;
+  Map<String, String> _apiKeysByProvider = <String, String>{};
   int _maxSteps = 15;
   bool _disableMaxSteps = false;
   double _temperature = 1.0;
@@ -861,6 +911,24 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     }
     final storedModel = prefs.getString('api_model');
     _model = storedModel ?? _defaultModel;
+    final storedProvider = prefs.getString(providerPrefKey);
+    _providerId = normalizeProviderId(
+      storedProvider,
+      fallbackBaseUrl: _baseUrl,
+    );
+    _apiKeysByProvider = _decodeApiKeysMap(
+      prefs.getString(apiKeysByProviderPrefKey),
+    );
+    final normalizedLegacyKey =
+        ModelCatalogService.normalizeApiKey(_apiKey ?? '');
+    if (normalizedLegacyKey.isNotEmpty &&
+        !_apiKeysByProvider.containsKey(_providerId)) {
+      _apiKeysByProvider[_providerId] = normalizedLegacyKey;
+      await prefs.setString(
+        apiKeysByProviderPrefKey,
+        jsonEncode(_apiKeysByProvider),
+      );
+    }
     _maxSteps = prefs.getInt('api_max_steps') ?? 15;
     _disableMaxSteps = prefs.getBool('api_disable_max_steps') ?? false;
     _temperature = prefs.getDouble('api_temperature') ?? 1.0;
@@ -874,6 +942,8 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     required String apiKey,
     String? baseUrl,
     String? model,
+    String? providerId,
+    bool updateProviderKey = true,
     bool allowEmptyBaseUrl = false,
     bool allowEmptyModel = false,
   }) async {
@@ -882,8 +952,28 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     // Clean up the API key in case the user pasted "Bearer sk-..."
     final cleanApiKey = ModelCatalogService.normalizeApiKey(apiKey);
 
+    if (providerId != null && providerId.trim().isNotEmpty) {
+      _providerId = normalizeProviderId(
+        providerId,
+        fallbackBaseUrl: baseUrl ?? _baseUrl,
+      );
+      await prefs.setString(providerPrefKey, _providerId);
+    }
+
     _apiKey = cleanApiKey;
     await prefs.setString('api_key', cleanApiKey);
+
+    if (updateProviderKey) {
+      if (cleanApiKey.isEmpty) {
+        _apiKeysByProvider.remove(_providerId);
+      } else {
+        _apiKeysByProvider[_providerId] = cleanApiKey;
+      }
+      await prefs.setString(
+        apiKeysByProviderPrefKey,
+        jsonEncode(_apiKeysByProvider),
+      );
+    }
 
     if (baseUrl != null) {
       final normalizedUrl = ModelCatalogService.normalizeBaseUrl(baseUrl);
@@ -901,11 +991,12 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     }
   }
 
-  Future<void> clearConfiguration() async {
+  Future<void> clearConfiguration({bool preserveProviderKeys = true}) async {
     await saveSettings(
       apiKey: '',
       baseUrl: '',
       model: '',
+      updateProviderKey: !preserveProviderKeys,
       allowEmptyBaseUrl: true,
       allowEmptyModel: true,
     );
@@ -955,6 +1046,11 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
   String get baseUrl => _baseUrl;
   String get model => _model;
   String get apiKey => _apiKey ?? '';
+  String get providerId => _providerId;
+  Map<String, String> get apiKeysByProvider =>
+      Map.unmodifiable(_apiKeysByProvider);
+  String apiKeyForProvider(String providerId) =>
+      _apiKeysByProvider[normalizeProviderId(providerId)] ?? '';
   int get maxSteps => _disableMaxSteps ? 999 : _maxSteps;
   int get rawMaxSteps => _maxSteps; // For the slider UI
   bool get disableMaxSteps => _disableMaxSteps;

@@ -342,5 +342,76 @@ void main() {
         expect(find.textContaining('Replace ".X"'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'preserves and restores saved and draft API keys when switching provider cards',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({
+          'api_provider': 'nvidia',
+          'api_key': 'nvapi-onboarding',
+          'api_base_url': 'https://integrate.api.nvidia.com/v1',
+          'api_model': 'z-ai/glm-5.2',
+          'api_keys_by_provider': jsonEncode({
+            'nvidia': 'nvapi-onboarding',
+          }),
+        });
+
+        final aiService = AiService();
+        await advanceToAiSetup(tester, aiService: aiService);
+
+        TextField apiKeyField() => tester.widget<TextField>(
+          find.byWidgetPredicate(
+            (w) => w is TextField && w.decoration?.labelText == 'API Key',
+          ),
+        );
+        Finder apiKeyFinder() => find.byWidgetPredicate(
+          (w) => w is TextField && w.decoration?.labelText == 'API Key',
+        );
+
+        final providerStripScrollable = find.descendant(
+          of: find.byWidgetPredicate(
+            (w) => w is ListView && w.scrollDirection == Axis.horizontal,
+          ),
+          matching: find.byType(Scrollable),
+        );
+
+        Future<void> tapProviderCard(String label, double targetOffset) async {
+          final scrollState =
+              tester.state<ScrollableState>(providerStripScrollable);
+          final position = scrollState.position;
+          final clamped = targetOffset.isInfinite
+              ? position.maxScrollExtent
+              : targetOffset.clamp(
+                  position.minScrollExtent,
+                  position.maxScrollExtent,
+                );
+          position.jumpTo(clamped);
+          await tester.pumpAndSettle();
+          final target = find.text(label);
+          await tester.tap(target);
+          await tester.pumpAndSettle();
+        }
+
+        expect(apiKeyField().controller?.text, 'nvapi-onboarding');
+
+        // Switch to OpenRouter and type a draft key.
+        await tapProviderCard('OpenRouter', 120);
+        expect(apiKeyField().controller?.text, '');
+
+        await tester.enterText(apiKeyFinder(), 'sk-or-draft');
+        await tester.pumpAndSettle();
+
+        // Switch to Custom clears UI fields without erasing saved keys.
+        await tapProviderCard('Custom', double.infinity);
+        expect(apiKeyField().controller?.text, '');
+
+        // Switch back to NVIDIA and OpenRouter to verify restoration.
+        await tapProviderCard('NVIDIA', 220);
+        expect(apiKeyField().controller?.text, 'nvapi-onboarding');
+
+        await tapProviderCard('OpenRouter', 120);
+        expect(apiKeyField().controller?.text, 'sk-or-draft');
+      },
+    );
   });
 }
