@@ -631,7 +631,7 @@ void main() {
         taskResponder: (sys, prompt) => jsonEncode({
           'persona_id': 'social_manager',
           'confidence': 0.9,
-          'intent_type': 'chat',
+          'intent_type': 'skill_or_task',
           'matched_routine_id': null,
           'routine_action': null,
           'rationale': 'Social caption request.',

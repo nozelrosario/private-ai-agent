@@ -554,6 +554,7 @@ void main() {
         name: 'Tester',
         description: 'test',
         systemPromptModifier: '',
+        memoryConfig: const PersonaMemoryConfig(enabled: false),
       );
       final ai = _CapturingFakeAi((idx, sys, user) {
         if (idx == 0) {
